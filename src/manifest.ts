@@ -81,7 +81,13 @@ const manifest: PaperclipPluginManifestV1 = {
           workdir: {
             type: "string",
             default: "/home/user",
-            description: "Working directory of the sandbox. Also holds the plugin's staging files.",
+            description: "Working directory of the sandbox.",
+          },
+          stagingDir: {
+            type: "string",
+            default: "/var/tmp/paperclip-dokploy-sandbox",
+            description:
+              "Absolute path outside workdir where the plugin keeps its staging files.",
           },
           timeoutMs: {
             type: "number",

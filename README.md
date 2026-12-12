@@ -23,7 +23,7 @@ It talks to the Dokploy API directly. There is no bridge or extra service to dep
    - `node` and every agent CLI your runs use (`claude`, `codex`, `gemini`, ...) on `PATH`,
    - `sh`, `setsid`, `nohup`, `tar`, `sha256sum`, `base64`, `wc`, `tail`, `head`, `dd` and `cat` (any normal Linux image has them),
    - a writable `workdir` (default `/home/user`) and home directory. Commands run as a non-root user, so the image's user must own those.
-4. **Optional: gVisor.** For stronger isolation install [`runsc`](https://gvisor.dev/docs/user_guide/install/) on the server, register it as a Docker runtime with shared file access (see the Dokploy docs), and set `runtime` to `runsc`. The plugin keeps all its staging files under `workdir`, so it works with gVisor's in-memory `/tmp`.
+4. **Optional: gVisor.** For stronger isolation install [`runsc`](https://gvisor.dev/docs/user_guide/install/) on the server, register it as a Docker runtime with shared file access (see the Dokploy docs), and set `runtime` to `runsc`. The plugin keeps its staging files in `/var/tmp` by default, which is on the container's root filesystem and so works with gVisor's in-memory `/tmp`. Staging stays out of `<cwd>/.paperclip` because Paperclip manages that directory itself during adapter checks and runs.
 5. **Install the plugin** in Paperclip by package name (`paperclip-plugin-dokploy-sandbox`) and create an environment with `driver: "sandbox"` and `provider: "dokploy"` under Instance Settings, Environments. Paste the API key there: the manifest marks `apiKey` as a `secret-ref`, so Paperclip stores it as a company secret.
 
 The environment's probe creates a sandbox, runs `node --version`, removes it, and reports the node version or the step that failed.
@@ -42,7 +42,8 @@ The environment's probe creates a sandbox, runs `node --version`, removes it, an
 | `maxLifetimeMs` | no | `86400000` (24 h) | Hard lifetime limit. Dokploy caps it at 24 hours. |
 | `networkMode` | no | `internet` | `internet` or `isolated` (no network at all). |
 | `runtime` | no | Docker default (`runc`) | Docker runtime, for example `runsc` for gVisor. |
-| `workdir` | no | `/home/user` | Working directory of the sandbox. Also holds the plugin's staging files in `<workdir>/.paperclip`. |
+| `workdir` | no | `/home/user` | Working directory of the sandbox. |
+| `stagingDir` | no | `/var/tmp/paperclip-dokploy-sandbox` | Directory for the plugin's staging files. Must be an absolute path outside `workdir`. |
 | `timeoutMs` | no | `1800000` (30 min) | Default per-command timeout. Not limited by Dokploy; may be anything up to `maxLifetimeMs`. |
 | `pollIntervalMs` | no | `2000` | How often a running command is polled for new output and its exit code (500 to 60000). |
 
@@ -50,13 +51,13 @@ The environment's probe creates a sandbox, runs `node --version`, removes it, an
 
 | Dokploy limit | Workaround |
 | --- | --- |
-| No stdin | Stdin is written to `<workdir>/.paperclip/stdin-<uuid>` with `writeFile`, redirected into the command with `< file`, and deleted afterwards. |
+| No stdin | Stdin is written to `<stagingDir>/stdin-<uuid>` with `writeFile`, redirected into the command with `< file`, and deleted afterwards. |
 | No Dokploy call runs longer than 10 minutes (`sandbox.exec` and the WebSocket both reject a larger `timeoutMs`) | Commands run detached (`setsid nohup sh -c ... &`) and the plugin polls with short `sandbox.exec` calls (60 s each) every `pollIntervalMs` until the command writes its exit code to a file. The command's own `timeoutMs` is enforced by the plugin, and every `timeoutMs` sent to Dokploy is clamped to 10 minutes. Output reaches the log at the poll cadence, not instantly. |
-| Output is capped at 1 MiB per stream | The command is wrapped so stdout and stderr are also written to files in `<workdir>/.paperclip`. The files are read back and returned, so the result is byte-exact (NUL bytes included) and not limited to 1 MiB. Each poll also returns the bytes added since the last poll (at most 256 KiB per stream), which are forwarded to the log. |
+| Output is capped at 1 MiB per stream | The command is wrapped so stdout and stderr are also written to files in `<stagingDir>`. The files are read back and returned, so the result is byte-exact (NUL bytes included) and not limited to 1 MiB. Each poll also returns the bytes added since the last poll (at most 256 KiB per stream), which are forwarded to the log. |
 | Files are capped at 10 MiB per call | Files over 8 MiB are moved as numbered parts. Uploads are joined with one `cat` and checked with `sha256sum` against the local hash before they count as written. Downloads are split with `dd`, read part by part and checked against the sandbox's `sha256sum`. |
 | Inactivity timeout (5 minutes by default) | `sandbox.setTimeout` is called before every command. Errors from it are ignored. |
 | Each call on a remote server opens an SSH connection | At most 4 file transfers are in flight at once. |
-| `/tmp` is in memory under gVisor and invisible to `writeFile` | All staging files live under `workdir`. |
+| `/tmp` is in memory under gVisor and invisible to `writeFile` | All staging files live under `stagingDir`, `/var/tmp` by default. |
 | A timed-out command must not linger | When `timeoutMs` passes the plugin kills the command's process group and returns `timedOut: true` with exit code 124. |
 
 The plugin never logs the API key or puts it in an error message, a command line or a file inside the sandbox.

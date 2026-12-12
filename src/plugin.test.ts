@@ -100,7 +100,15 @@ class FakeDokploy {
 }
 
 function config(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return { dokployUrl: "https://dokploy.test", apiKey: KEY, image: "node:24", workdir, pollIntervalMs: 50, ...overrides };
+  return {
+    dokployUrl: "https://dokploy.test",
+    apiKey: KEY,
+    image: "node:24",
+    workdir,
+    stagingDir: path.join(tmp, "staging"),
+    pollIntervalMs: 50,
+    ...overrides,
+  };
 }
 
 function lease(id = "sbx-1") {
@@ -168,6 +176,7 @@ describe("Dokploy sandbox provider plugin", () => {
         networkMode: "internet",
         runtime: null,
         workdir: "/home/user",
+        stagingDir: "/var/tmp/paperclip-dokploy-sandbox",
         timeoutMs: 1_800_000,
         pollIntervalMs: 2000,
       },
@@ -233,6 +242,27 @@ describe("Dokploy sandbox provider plugin", () => {
       errors: ["dokployUrl must use HTTPS unless it points at localhost or a private network address."],
     });
   });
+
+  it.each(["relative/dir", "/", "/home/user", "/home/user/.staging"])(
+    "rejects a stagingDir inside the workdir or not absolute",
+    async (stagingDir) => {
+      await expect(
+        plugin.definition.onEnvironmentValidateConfig?.({
+          driverKey: "dokploy",
+          config: {
+            dokployUrl: "https://dokploy.test",
+            apiKey: "k",
+            image: "node:24",
+            workdir: "/home/user",
+            stagingDir,
+          },
+        }),
+      ).resolves.toEqual({
+        ok: false,
+        errors: ["stagingDir must be an absolute path outside workdir."],
+      });
+    },
+  );
 
   it("reports every missing or invalid field", async () => {
     await expect(
@@ -446,20 +476,40 @@ describe("Dokploy sandbox provider plugin", () => {
     expect((await fs.stat(remote)).isDirectory()).toBe(true);
   });
 
+  it("keeps staging files outside the workdir by default", async () => {
+    const result = await execute({ config: config({ workdir: "/home/user", stagingDir: undefined }) });
+
+    expect(result).toMatchObject({ exitCode: 0, stdout: "hi\n" });
+    const commands = fake.execCommands.join("\n");
+    expect(commands).toContain("/var/tmp/paperclip-dokploy-sandbox/out-");
+    expect(commands).not.toContain("/home/user/.paperclip");
+    expect(fake.execCommands.some((cmd) => cmd.includes("kill -0"))).toBe(true);
+  });
+
+  it("uses a configured stagingDir", async () => {
+    const stagingDir = path.join(tmp, "custom-staging");
+
+    const result = await execute({ config: config({ stagingDir }) });
+
+    expect(result).toMatchObject({ exitCode: 0, stdout: "hi\n" });
+    expect(fake.execCommands.join("\n")).toContain(`${stagingDir}/out-`);
+    expect((await fs.stat(stagingDir)).isDirectory()).toBe(true);
+  });
+
   it("execute stages stdin in a file and removes it afterwards", async () => {
     const result = await execute({ command: "cat", args: [], stdin: "hello from stdin\n" });
 
     expect(result).toEqual({ exitCode: 0, timedOut: false, signal: null, stdout: "hello from stdin\n", stderr: "" });
     const stdinWrites = fake
       .callsTo("sandbox.writeFile")
-      .filter((call) => /\/\.paperclip\/stdin-[0-9a-f-]+$/.test(String(call.body.path)));
+      .filter((call) => /\/staging\/stdin-[0-9a-f-]+$/.test(String(call.body.path)));
     expect(stdinWrites).toHaveLength(1);
     expect(stdinWrites[0]!.body.encoding).toBe("base64");
     expect(Buffer.from(String(stdinWrites[0]!.body.content), "base64").toString("utf8")).toBe("hello from stdin\n");
     const launch = fake.execCommands.find((cmd) => cmd.startsWith("setsid "))!;
     expect(launch).toContain(String(stdinWrites[0]!.body.path));
     expect(launch).toContain(" < ");
-    const leftovers = await fs.readdir(path.join(workdir, ".paperclip"));
+    const leftovers = await fs.readdir(path.join(tmp, "staging"));
     expect(leftovers.filter((name) => name.startsWith("stdin-") || name.startsWith("out-"))).toEqual([]);
   });
 
@@ -479,7 +529,7 @@ describe("Dokploy sandbox provider plugin", () => {
 
     expect(result).toMatchObject({ exitCode: 124, timedOut: true, signal: null });
     expect(Date.now() - startedAt).toBeLessThan(10_000);
-    const leftovers = await fs.readdir(path.join(workdir, ".paperclip"));
+    const leftovers = await fs.readdir(path.join(tmp, "staging"));
     expect(leftovers.filter((name) => name.startsWith("out-"))).toEqual([]);
   });
 
