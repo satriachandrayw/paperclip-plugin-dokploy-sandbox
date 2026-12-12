@@ -1,0 +1,581 @@
+import { spawn } from "node:child_process";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const KEY = "test-secret-key-123";
+const MIB = 1024 * 1024;
+
+let plugin: typeof import("./plugin.js").default;
+let tmp: string;
+let workdir: string;
+let fake: FakeDokploy;
+const events: string[] = [];
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+function runShell(cmd: string, cwd?: string): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  return new Promise((resolve) => {
+    const child = spawn("sh", ["-c", cmd], { cwd });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
+    child.on("close", (code) =>
+      resolve({
+        stdout: Buffer.concat(out).toString("utf8"),
+        stderr: Buffer.concat(err).toString("utf8"),
+        exitCode: code ?? 1,
+      }),
+    );
+  });
+}
+
+interface FakeCall {
+  procedure: string;
+  method: string;
+  body: Record<string, unknown>;
+  query: Record<string, string>;
+}
+
+/** In-process Dokploy API: sandbox paths are real paths under the test's temp dir and exec runs a real `sh -c`. */
+class FakeDokploy {
+  calls: FakeCall[] = [];
+  failures = new Map<string, number>();
+  status = "running";
+  execOverride: ((cmd: string) => Record<string, unknown> | undefined) | null = null;
+
+  fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = new URL(String(input));
+    const procedure = url.pathname.replace(/^.*\/api\//, "");
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    const query = Object.fromEntries(url.searchParams.entries());
+    this.calls.push({ procedure, method: init?.method ?? "GET", body, query });
+    events.push(`http:${procedure}`);
+    const failure = this.failures.get(procedure);
+    if (failure) return json({ message: "boom" }, failure);
+    switch (procedure) {
+      case "sandbox.create":
+        return json({ sandboxId: "sbx-1" });
+      case "sandbox.one":
+        return json({ sandboxId: query.sandboxId, status: this.status });
+      case "sandbox.setTimeout":
+      case "sandbox.kill":
+      case "sandbox.remove":
+        return json({ success: true });
+      case "sandbox.exec": {
+        const override = this.execOverride?.(String(body.cmd));
+        if (override) return json(override);
+        const result = await runShell(String(body.cmd), body.cwd as string | undefined);
+        return json({ ...result, timedOut: false, truncated: false });
+      }
+      case "sandbox.writeFile": {
+        const target = String(body.path);
+        await fs.mkdir(path.dirname(target), { recursive: true });
+        await fs.writeFile(target, Buffer.from(String(body.content), "base64"));
+        return json({ success: true });
+      }
+      case "sandbox.readFile": {
+        const bytes = await fs.readFile(query.path!).catch(() => null);
+        if (!bytes) return json({ message: "not found" }, 404);
+        if (bytes.byteLength > 10 * MIB) return json({ message: "file too large" }, 413);
+        return json({ content: bytes.toString("base64") });
+      }
+      default:
+        return json({ message: "unknown procedure" }, 404);
+    }
+  };
+
+  callsTo(procedure: string): FakeCall[] {
+    return this.calls.filter((call) => call.procedure === procedure);
+  }
+}
+
+/** Stands in for Dokploy's /sandbox-exec socket: runs the command with a real shell and enforces timeoutMs. */
+class FakeWebSocket {
+  static connections: Array<{ url: string; headers: Record<string, string> }> = [];
+  static commands: string[] = [];
+  private listeners: Record<string, Array<(event: unknown) => void>> = {};
+
+  constructor(url: string, init: { headers: Record<string, string> }) {
+    FakeWebSocket.connections.push({ url, headers: init.headers });
+    setTimeout(() => this.emit("open", {}), 0);
+  }
+
+  addEventListener(type: string, listener: (event: unknown) => void): void {
+    (this.listeners[type] ??= []).push(listener);
+  }
+
+  close(): void {}
+
+  send(raw: string): void {
+    const message = JSON.parse(raw) as { type: string; cmd: string; timeoutMs: number };
+    events.push("ws:exec");
+    FakeWebSocket.commands.push(message.cmd);
+    const child = spawn("sh", ["-c", message.cmd], { detached: true });
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        process.kill(-child.pid!, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    }, message.timeoutMs);
+    const forward = (type: "stdout" | "stderr") => (chunk: Buffer) =>
+      this.emit("message", { data: JSON.stringify({ type, data: chunk.toString("utf8") }) });
+    child.stdout.on("data", forward("stdout"));
+    child.stderr.on("data", forward("stderr"));
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      this.emit("message", {
+        data: JSON.stringify({ type: "exit", exitCode: timedOut ? 124 : (code ?? 1), timedOut }),
+      });
+    });
+  }
+
+  private emit(type: string, event: unknown): void {
+    for (const listener of this.listeners[type] ?? []) listener(event);
+  }
+}
+
+function config(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return { dokployUrl: "https://dokploy.test", apiKey: KEY, image: "node:24", workdir, ...overrides };
+}
+
+function lease(id = "sbx-1") {
+  return { providerLeaseId: id, metadata: {} };
+}
+
+async function execute(overrides: Record<string, unknown> = {}) {
+  return await plugin.definition.onEnvironmentExecute!({
+    driverKey: "dokploy",
+    companyId: "company-1",
+    environmentId: "env-1",
+    lease: lease(),
+    command: "sh",
+    args: ["-c", "echo hi"],
+    cwd: tmp,
+    config: config(),
+    ...overrides,
+  } as never);
+}
+
+const noopLogger = () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() });
+
+describe("Dokploy sandbox provider plugin", () => {
+  beforeEach(async () => {
+    tmp = await fs.mkdtemp(path.join(os.tmpdir(), "dokploy-plugin-test-"));
+    workdir = path.join(tmp, "home");
+    fake = new FakeDokploy();
+    events.length = 0;
+    FakeWebSocket.connections = [];
+    FakeWebSocket.commands = [];
+    vi.stubGlobal("fetch", fake.fetch);
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.resetModules();
+    plugin = (await import("./plugin.js")).default;
+  });
+
+  afterEach(async () => {
+    vi.unstubAllGlobals();
+    await fs.rm(tmp, { recursive: true, force: true });
+  });
+
+  it("declares the Dokploy environment lifecycle handlers", async () => {
+    expect(await plugin.definition.onHealth?.()).toEqual({
+      status: "ok",
+      message: "Dokploy sandbox provider plugin healthy",
+    });
+    expect(plugin.definition.onEnvironmentAcquireLease).toBeTypeOf("function");
+    expect(plugin.definition.onEnvironmentExecute).toBeTypeOf("function");
+  });
+
+  it("normalizes and validates the config with its defaults", async () => {
+    const result = await plugin.definition.onEnvironmentValidateConfig?.({
+      driverKey: "dokploy",
+      config: { dokployUrl: " https://dokploy.example.com ", apiKey: " secret-ref://key ", image: " node:24 ", cpu: "1.5" },
+    });
+
+    expect(result).toEqual({
+      ok: true,
+      normalizedConfig: {
+        dokployUrl: "https://dokploy.example.com",
+        apiKey: "secret-ref://key",
+        serverId: null,
+        image: "node:24",
+        cpu: 1.5,
+        memoryMb: 4096,
+        inactivityTimeoutMs: 1_800_000,
+        maxLifetimeMs: 86_400_000,
+        networkMode: "internet",
+        runtime: null,
+        workdir: "/home/user",
+        timeoutMs: 1_800_000,
+      },
+    });
+  });
+
+  it("rejects an http dokployUrl that is not localhost", async () => {
+    await expect(
+      plugin.definition.onEnvironmentValidateConfig?.({
+        driverKey: "dokploy",
+        config: { dokployUrl: "http://dokploy.example.com", apiKey: "k", image: "node:24" },
+      }),
+    ).resolves.toEqual({ ok: false, errors: ["dokployUrl must use HTTPS unless it points at localhost."] });
+
+    await expect(
+      plugin.definition.onEnvironmentValidateConfig?.({
+        driverKey: "dokploy",
+        config: { dokployUrl: "http://localhost:3000", apiKey: "k", image: "node:24" },
+      }),
+    ).resolves.toMatchObject({ ok: true });
+  });
+
+  it("reports every missing or invalid field", async () => {
+    await expect(
+      plugin.definition.onEnvironmentValidateConfig?.({
+        driverKey: "dokploy",
+        config: { networkMode: "bridge", workdir: "relative", cpu: 0 },
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      errors: [
+        "Dokploy sandbox environments require dokployUrl.",
+        "Dokploy sandbox environments require apiKey.",
+        "Dokploy sandbox environments require image.",
+        "cpu must be between 0.1 and 64.",
+        "networkMode must be isolated or internet.",
+        "workdir must be an absolute POSIX path.",
+      ],
+    });
+  });
+
+  it("acquire creates a sandbox and returns its id as the lease", async () => {
+    const result = await plugin.definition.onEnvironmentAcquireLease?.({
+      driverKey: "dokploy",
+      companyId: "company-1",
+      environmentId: "env-1",
+      runId: "run-1",
+      config: config({ serverId: "srv-1", runtime: "runsc" }),
+    } as never);
+
+    expect(result).toEqual({
+      providerLeaseId: "sbx-1",
+      metadata: { provider: "dokploy", remoteCwd: workdir, fileTransfer: true },
+    });
+    const create = fake.callsTo("sandbox.create");
+    expect(create).toHaveLength(1);
+    expect(create[0]!.body).toEqual({
+      image: "node:24",
+      name: "pc-run-1",
+      cpu: 2,
+      memoryMb: 4096,
+      timeoutMs: 1_800_000,
+      maxLifetimeMs: 86_400_000,
+      networkMode: "internet",
+      runtime: "runsc",
+      workdir,
+      serverId: "srv-1",
+    });
+  });
+
+  it("cuts the sandbox name to 63 characters and honours requestedCwd", async () => {
+    const result = await plugin.definition.onEnvironmentAcquireLease?.({
+      driverKey: "dokploy",
+      companyId: "company-1",
+      environmentId: "env-1",
+      runId: "r".repeat(100),
+      requestedCwd: " /workspace/project ",
+      config: config(),
+    } as never);
+
+    expect(String(fake.callsTo("sandbox.create")[0]!.body.name)).toHaveLength(63);
+    expect(result?.metadata).toMatchObject({ remoteCwd: "/workspace/project" });
+    expect(fake.callsTo("sandbox.create")[0]!.body).not.toHaveProperty("serverId");
+    expect(fake.callsTo("sandbox.create")[0]!.body).not.toHaveProperty("runtime");
+  });
+
+  it("resumes a running sandbox and reports anything else as a lost lease", async () => {
+    const resume = () =>
+      plugin.definition.onEnvironmentResumeLease?.({
+        driverKey: "dokploy",
+        companyId: "company-1",
+        environmentId: "env-1",
+        providerLeaseId: "sbx-1",
+        leaseMetadata: { remoteCwd: "/workspace/project" },
+        config: config(),
+      } as never);
+
+    await expect(resume()).resolves.toEqual({
+      providerLeaseId: "sbx-1",
+      metadata: { provider: "dokploy", remoteCwd: "/workspace/project", fileTransfer: true, resumedLease: true },
+    });
+
+    fake.status = "killed";
+    const expired = { providerLeaseId: null, metadata: { provider: "dokploy", expired: true } };
+    await expect(resume()).resolves.toEqual(expired);
+
+    fake.status = "running";
+    fake.failures.set("sandbox.one", 404);
+    await expect(resume()).resolves.toEqual(expired);
+
+    fake.failures.set("sandbox.one", 500);
+    await expect(resume()).rejects.toThrow(/sandbox\.one/);
+  });
+
+  it("release returns a destroyed receipt after remove succeeds", async () => {
+    const receipt = await plugin.definition.onEnvironmentReleaseLease?.({
+      driverKey: "dokploy",
+      companyId: "company-1",
+      environmentId: "env-1",
+      providerLeaseId: "sbx-1",
+      config: config(),
+    } as never);
+
+    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "destroyed" });
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(1);
+    expect(fake.callsTo("sandbox.remove")[0]!.body).toEqual({ sandboxId: "sbx-1" });
+  });
+
+  it("release throws and returns no receipt when remove fails", async () => {
+    fake.failures.set("sandbox.remove", 500);
+
+    await expect(
+      plugin.definition.onEnvironmentReleaseLease?.({
+        driverKey: "dokploy",
+        companyId: "company-1",
+        environmentId: "env-1",
+        providerLeaseId: "sbx-1",
+        config: config(),
+      } as never),
+    ).rejects.toThrow(/sandbox\.remove/);
+  });
+
+  it("destroy returns a destroyed receipt only after remove succeeds", async () => {
+    const params = {
+      driverKey: "dokploy",
+      companyId: "company-1",
+      environmentId: "env-1",
+      providerLeaseId: "sbx-1",
+      config: config(),
+    } as never;
+
+    await expect(plugin.definition.onEnvironmentDestroyLease?.(params)).resolves.toEqual({
+      providerLeaseId: "sbx-1",
+      state: "destroyed",
+    });
+
+    fake.failures.set("sandbox.remove", 502);
+    await expect(plugin.definition.onEnvironmentDestroyLease?.(params)).rejects.toThrow(/sandbox\.remove/);
+  });
+
+  it("stop kills the sandbox and returns a receipt", async () => {
+    const receipt = await plugin.definition.onEnvironmentStopLease?.({
+      driverKey: "dokploy",
+      companyId: "company-1",
+      environmentId: "env-1",
+      providerLeaseId: "sbx-1",
+      config: config(),
+    } as never);
+
+    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "stopped" });
+    expect(fake.callsTo("sandbox.kill")).toHaveLength(1);
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(0);
+  });
+
+  it("probe creates a sandbox, reports the node version and removes the sandbox", async () => {
+    fake.execOverride = (cmd) =>
+      cmd === "node --version"
+        ? { stdout: "v24.11.0\n", stderr: "", exitCode: 0, timedOut: false, truncated: false }
+        : undefined;
+
+    const result = await plugin.definition.onEnvironmentProbe?.({
+      driverKey: "dokploy",
+      companyId: "company-1",
+      environmentId: "env-1",
+      config: config(),
+    } as never);
+
+    expect(result).toMatchObject({ ok: true, metadata: { provider: "dokploy", nodeVersion: "v24.11.0" } });
+    expect(result?.summary).toContain("v24.11.0");
+    expect(events).toEqual(["http:sandbox.create", "http:sandbox.exec", "http:sandbox.remove"]);
+  });
+
+  it("probe names the failing step and still removes the sandbox", async () => {
+    fake.execOverride = () => ({ stdout: "", stderr: "node: not found", exitCode: 127, timedOut: false, truncated: false });
+
+    const result = await plugin.definition.onEnvironmentProbe?.({
+      driverKey: "dokploy",
+      companyId: "company-1",
+      environmentId: "env-1",
+      config: config(),
+    } as never);
+
+    expect(result).toMatchObject({ ok: false, metadata: { step: "run node --version" } });
+    expect(JSON.stringify(result)).not.toContain(KEY);
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(1);
+
+    fake.execOverride = null;
+    fake.failures.set("sandbox.create", 500);
+    const createFailure = await plugin.definition.onEnvironmentProbe?.({
+      driverKey: "dokploy",
+      companyId: "company-1",
+      environmentId: "env-1",
+      config: config(),
+    } as never);
+    expect(createFailure).toMatchObject({ ok: false, metadata: { step: "create sandbox" } });
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(1);
+  });
+
+  it("realize workspace creates the working directory", async () => {
+    const remote = path.join(tmp, "workspace", "project");
+
+    const result = await plugin.definition.onEnvironmentRealizeWorkspace?.({
+      driverKey: "dokploy",
+      companyId: "company-1",
+      environmentId: "env-1",
+      lease: { providerLeaseId: "sbx-1", metadata: { remoteCwd: remote } },
+      workspace: { localPath: "/host/project", metadata: {} },
+      config: config(),
+    } as never);
+
+    expect(result).toEqual({ cwd: remote, metadata: { provider: "dokploy", remoteCwd: remote } });
+    expect((await fs.stat(remote)).isDirectory()).toBe(true);
+  });
+
+  it("execute stages stdin in a file and removes it afterwards", async () => {
+    const result = await execute({ command: "cat", args: [], stdin: "hello from stdin\n" });
+
+    expect(result).toEqual({ exitCode: 0, timedOut: false, signal: null, stdout: "hello from stdin\n", stderr: "" });
+    const stdinWrites = fake
+      .callsTo("sandbox.writeFile")
+      .filter((call) => /\/\.paperclip\/stdin-[0-9a-f-]+$/.test(String(call.body.path)));
+    expect(stdinWrites).toHaveLength(1);
+    expect(stdinWrites[0]!.body.encoding).toBe("base64");
+    expect(Buffer.from(String(stdinWrites[0]!.body.content), "base64").toString("utf8")).toBe("hello from stdin\n");
+    expect(FakeWebSocket.commands[0]).toContain(`< '${String(stdinWrites[0]!.body.path)}'`);
+    const leftovers = await fs.readdir(path.join(workdir, ".paperclip"));
+    expect(leftovers.filter((name) => name.startsWith("stdin-") || name.startsWith("out-"))).toEqual([]);
+  });
+
+  it("execute returns stdout with NUL bytes unchanged", async () => {
+    const result = await execute({ command: "printf", args: ["a\\000b\\000c"] });
+
+    expect(result).toMatchObject({ exitCode: 0, timedOut: false });
+    expect(result?.stdout).toBe("a\u0000b\u0000c");
+    expect(result?.stdout.length).toBe(5);
+    expect(result?.stderr).toBe("");
+  });
+
+  it("execute returns exit code 124 when the command times out", async () => {
+    const startedAt = Date.now();
+
+    const result = await execute({ command: "sleep", args: ["30"], timeoutMs: 300 });
+
+    expect(result).toMatchObject({ exitCode: 124, timedOut: true, signal: null });
+    expect(Date.now() - startedAt).toBeLessThan(10_000);
+    const leftovers = await fs.readdir(path.join(workdir, ".paperclip"));
+    expect(leftovers.filter((name) => name.startsWith("out-"))).toEqual([]);
+  });
+
+  it("execute refreshes the inactivity timeout before each command", async () => {
+    await execute({ config: config({ inactivityTimeoutMs: 900_000 }) });
+    await execute({ config: config({ inactivityTimeoutMs: 900_000 }) });
+
+    const wsIndexes = events.flatMap((event, index) => (event === "ws:exec" ? [index] : []));
+    expect(wsIndexes).toHaveLength(2);
+    let previous = -1;
+    for (const index of wsIndexes) {
+      expect(events.slice(previous + 1, index).filter((event) => event === "http:sandbox.setTimeout")).toHaveLength(1);
+      previous = index;
+    }
+    const refreshes = fake.callsTo("sandbox.setTimeout");
+    expect(refreshes).toHaveLength(2);
+    expect(refreshes[0]!.body).toEqual({ sandboxId: "sbx-1", timeoutMs: 900_000 });
+  });
+
+  it("execute carries on when refreshing the inactivity timeout fails", async () => {
+    fake.failures.set("sandbox.setTimeout", 500);
+
+    const result = await execute();
+
+    expect(result).toMatchObject({ exitCode: 0, stdout: "hi\n" });
+  });
+
+  it("execute passes env and cwd, returns stderr and the real exit code", async () => {
+    const result = await execute({
+      command: "sh",
+      args: ["-c", 'printf %s "$GREETING"; pwd >&2; exit 3'],
+      env: { GREETING: "it's a b" },
+      cwd: tmp,
+    });
+
+    expect(result).toMatchObject({ exitCode: 3, timedOut: false, stdout: "it's a b" });
+    expect(result?.stderr.trim()).toBe(tmp);
+  });
+
+  it("execute connects with the api key header and forwards live output to the logger", async () => {
+    const logger = noopLogger();
+    await plugin.definition.setup?.({ logger } as never);
+
+    await execute({ command: "sh", args: ["-c", "echo out-line; echo err-line >&2"] });
+
+    expect(FakeWebSocket.connections).toEqual([
+      { url: "wss://dokploy.test/sandbox-exec?sandboxId=sbx-1", headers: { "x-api-key": KEY } },
+    ]);
+    expect(logger.info).toHaveBeenCalledWith("[dokploy exec stdout] out-line");
+    expect(logger.warn).toHaveBeenCalledWith("[dokploy exec stderr] err-line");
+  });
+
+  it("execute does not log bridge-channel traffic and strips its marker variable", async () => {
+    const logger = noopLogger();
+    await plugin.definition.setup?.({ logger } as never);
+    logger.info.mockClear();
+
+    const result = await execute({
+      command: "sh",
+      args: ["-c", 'echo "channel=${PAPERCLIP_SANDBOX_EXEC_CHANNEL:-unset} keep=$KEEP_ME"'],
+      env: { PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge", KEEP_ME: "visible" },
+    });
+
+    expect(result?.stdout).toBe("channel=unset keep=visible\n");
+    expect(logger.info).not.toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("execute reports a lost lease the way the reference does", async () => {
+    fake.failures.set("sandbox.exec", 404);
+
+    const result = await execute();
+
+    expect(result).toMatchObject({ exitCode: 1, timedOut: false, signal: null, stdout: "" });
+    expect(result?.stderr).toContain("404");
+    expect(result?.stderr).not.toContain(KEY);
+  });
+
+  it("execute without a lease id returns a failed result", async () => {
+    const result = await execute({ lease: { providerLeaseId: null, metadata: {} } });
+
+    expect(result).toEqual({
+      exitCode: 1,
+      timedOut: false,
+      signal: null,
+      stdout: "",
+      stderr: "No provider lease ID available for execution.\n",
+    });
+  });
+
+  it("execute reads output larger than one file part back in parts", async () => {
+    const result = await execute({
+      command: "sh",
+      args: ["-c", "head -c 9437184 /dev/zero | tr '\\000' 'x'"],
+    });
+
+    expect(result?.exitCode).toBe(0);
+    expect(result?.stdout.length).toBe(9 * MIB);
+  }, 60_000);
+});
