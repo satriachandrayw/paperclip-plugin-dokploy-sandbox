@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { definePlugin } from "@paperclipai/plugin-sdk";
 import type {
   PluginLogger,
@@ -140,10 +141,22 @@ async function ensureStagingDir(client: DokployClient, sandboxId: string, stagin
   preparedStagingDirs.add(key);
 }
 
+const POLL_EXEC_TIMEOUT_MS = 60_000;
+const POLL_MAX_BYTES_PER_STREAM = 256 * 1024;
+const MAX_CONSECUTIVE_POLL_FAILURES = 5;
+
+interface ExecFiles {
+  stdout: string;
+  stderr: string;
+  rc: string;
+  rcTmp: string;
+  pid: string;
+}
+
 /**
- * Wraps a command so stdout and stderr still reach the live stream but are also copied
- * byte for byte into files, which are read back for the result. Streamed text goes through
- * JSON and can be lossy; the files cannot.
+ * Builds the script that runs detached in the sandbox. stdout and stderr go straight into
+ * files (read back byte for byte at the end), and the exit code is written to the rc file
+ * last, atomically, so its presence means the command is done and the output files are complete.
  */
 function buildWrappedCommand(input: {
   command: string;
@@ -151,9 +164,9 @@ function buildWrappedCommand(input: {
   cwd: string;
   env: Record<string, string> | undefined;
   stdinPath: string | null;
-  files: { stdout: string; stderr: string; rc: string; pid: string };
+  files: ExecFiles;
 }): string {
-  const lines: string[] = [`echo $$ > ${shellQuote(input.files.pid)}`];
+  const lines: string[] = [];
   for (const [key, value] of Object.entries(input.env ?? {})) {
     if (!ENV_NAME_PATTERN.test(key)) throw new Error(`Invalid environment variable name: ${key}`);
     lines.push(`export ${key}=${shellQuote(value)}`);
@@ -161,10 +174,84 @@ function buildWrappedCommand(input: {
   const invocation = [input.command, ...input.args].map(shellQuote).join(" ");
   const redirect = input.stdinPath ? ` < ${shellQuote(input.stdinPath)}` : "";
   lines.push(
-    `{ { cd ${shellQuote(input.cwd)} && ${invocation}${redirect}; echo $? > ${shellQuote(input.files.rc)}; } 2>&1 1>&3 3>&- | tee ${shellQuote(input.files.stderr)} >&2; } 3>&1 | tee ${shellQuote(input.files.stdout)}`,
+    `{ cd ${shellQuote(input.cwd)} && ${invocation}${redirect}; } > ${shellQuote(input.files.stdout)} 2> ${shellQuote(input.files.stderr)}`,
+    `rc=$?`,
+    `echo "$rc" > ${shellQuote(input.files.rcTmp)} && mv -f ${shellQuote(input.files.rcTmp)} ${shellQuote(input.files.rc)}`,
   );
-  lines.push(`rc=$(cat ${shellQuote(input.files.rc)} 2>/dev/null)`, `exit "\${rc:-1}"`);
   return lines.join("\n");
+}
+
+/** One short exec that starts the wrapped command detached in its own session and prints its pid. */
+function buildLaunchCommand(wrapped: string, pidFile: string): string {
+  return [
+    `setsid nohup sh -c ${shellQuote(wrapped)} </dev/null >/dev/null 2>&1 &`,
+    `p=$!`,
+    `echo "$p" > ${shellQuote(pidFile)}`,
+    `echo "$p"`,
+  ].join("\n");
+}
+
+/**
+ * One short exec that reports whether the command is alive, whether the rc file exists and
+ * the bytes appended to stdout/stderr since the given offsets (base64, capped per poll).
+ * Liveness is read before the rc file, so a process that finished in between is never
+ * mistaken for a crash.
+ */
+function buildPollCommand(input: {
+  files: ExecFiles;
+  offsets: { stdout: number; stderr: number };
+  withData: boolean;
+}): string {
+  const lines = [
+    `p=$(cat ${shellQuote(input.files.pid)} 2>/dev/null)`,
+    `a=0; if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then a=1; fi`,
+    `echo "alive=$a"`,
+    `if [ -f ${shellQuote(input.files.rc)} ]; then echo "rc=$(cat ${shellQuote(input.files.rc)})"; fi`,
+  ];
+  for (const stream of ["stdout", "stderr"] as const) {
+    const file = shellQuote(input.files[stream]);
+    lines.push(`if [ -f ${file} ]; then echo "${stream}_size=$(wc -c < ${file} | tr -d ' ')"; fi`);
+    if (input.withData) {
+      lines.push(
+        `if [ -f ${file} ]; then echo "${stream}_data=$(tail -c +${input.offsets[stream] + 1} ${file} | head -c ${POLL_MAX_BYTES_PER_STREAM} | base64 | tr -d '\\n')"; fi`,
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
+interface PollState {
+  alive: boolean;
+  rc: number | null;
+  sizes: { stdout: number; stderr: number };
+  data: { stdout: Buffer | null; stderr: Buffer | null };
+}
+
+function parsePollOutput(output: string): PollState {
+  const values = new Map<string, string>();
+  for (const line of output.split("\n")) {
+    const index = line.indexOf("=");
+    if (index > 0) values.set(line.slice(0, index), line.slice(index + 1).trim());
+  }
+  const readInt = (key: string): number | null => {
+    const raw = values.get(key);
+    if (raw === undefined || !/^-?\d+$/.test(raw)) return null;
+    return Number.parseInt(raw, 10);
+  };
+  const readData = (key: string): Buffer | null => {
+    const raw = values.get(key);
+    return raw === undefined ? null : Buffer.from(raw, "base64");
+  };
+  return {
+    alive: values.get("alive") === "1",
+    rc: readInt("rc"),
+    sizes: { stdout: readInt("stdout_size") ?? 0, stderr: readInt("stderr_size") ?? 0 },
+    data: { stdout: readData("stdout_data"), stderr: readData("stderr_data") },
+  };
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 let pluginLogger: PluginLogger | null = null;
@@ -381,17 +468,37 @@ const plugin = definePlugin({
     const { config, client } = clientFor(params.config);
     const stagingDir = stagingDirFor(config);
     const token = randomUUID();
-    const files = {
+    const files: ExecFiles = {
       stdout: path.posix.join(stagingDir, `out-${token}.stdout`),
       stderr: path.posix.join(stagingDir, `out-${token}.stderr`),
       rc: path.posix.join(stagingDir, `out-${token}.rc`),
+      rcTmp: path.posix.join(stagingDir, `out-${token}.rc.tmp`),
       pid: path.posix.join(stagingDir, `out-${token}.pid`),
     };
     const stdinPath = typeof params.stdin === "string" ? path.posix.join(stagingDir, `stdin-${token}`) : null;
     const timeoutMs = params.timeoutMs ?? config.timeoutMs;
+    const pollIntervalMs = Math.max(1, config.pollIntervalMs);
     // Bridge-channel commands carry machine-consumed output, so they are never forwarded to the log.
     const isBridgeChannel = params.env?.[SANDBOX_EXEC_CHANNEL_ENV] === SANDBOX_EXEC_CHANNEL_BRIDGE;
-    const logger = pluginLogger;
+    const logger = isBridgeChannel ? null : pluginLogger;
+    const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
+    const offsets = { stdout: 0, stderr: 0 };
+
+    const poll = async (): Promise<PollState> => {
+      const result = await client.exec(sandboxId, {
+        cmd: buildPollCommand({ files, offsets, withData: logger !== null }),
+        timeoutMs: POLL_EXEC_TIMEOUT_MS,
+      });
+      if (result.exitCode !== 0) throw new Error(`Dokploy poll command failed (exit ${result.exitCode}).`);
+      const state = parsePollOutput(result.stdout);
+      for (const stream of ["stdout", "stderr"] as const) {
+        const chunk = state.data[stream];
+        if (!chunk || chunk.byteLength === 0) continue;
+        offsets[stream] += chunk.byteLength;
+        logDokployExecChunk(logger, stream, decoders[stream].write(chunk));
+      }
+      return state;
+    };
 
     try {
       // Keep a long run from hitting the idle timeout; a failure here is not fatal.
@@ -401,7 +508,7 @@ const plugin = definePlugin({
         await client.writeFile(sandboxId, stdinPath, Buffer.from(params.stdin as string, "utf8"));
       }
 
-      const cmd = buildWrappedCommand({
+      const wrapped = buildWrappedCommand({
         command: params.command,
         args: params.args ?? [],
         cwd: params.cwd ?? config.workdir,
@@ -409,35 +516,83 @@ const plugin = definePlugin({
         stdinPath,
         files,
       });
-      const streamed = await client.execStream(sandboxId, {
-        cmd,
-        timeoutMs,
-        onOutput:
-          logger && !isBridgeChannel
-            ? (stream, chunk) => logDokployExecChunk(logger, stream, chunk)
-            : undefined,
+      const startedAt = Date.now();
+      const launched = await client.exec(sandboxId, {
+        cmd: buildLaunchCommand(wrapped, files.pid),
+        timeoutMs: POLL_EXEC_TIMEOUT_MS,
       });
+      if (launched.exitCode !== 0 || !/^\d+$/.test(launched.stdout.trim())) {
+        const detail = `${launched.stderr}${launched.stdout}`.trim().slice(-500);
+        throw new Error(`Failed to start the command in the Dokploy sandbox${detail ? `: ${detail}` : "."}`);
+      }
 
-      if (streamed.timedOut) {
-        // Dokploy kills the tree on its own timeout; this also covers a command that outlived it.
+      let state: PollState = { alive: true, rc: null, sizes: { stdout: 0, stderr: 0 }, data: { stdout: null, stderr: null } };
+      let timedOut = false;
+      let crashed = false;
+      let failures = 0;
+      for (let first = true; ; first = false) {
+        const remaining = timeoutMs - (Date.now() - startedAt);
+        await sleep(Math.max(0, Math.min(first ? Math.min(pollIntervalMs, 250) : pollIntervalMs, remaining)));
+        try {
+          state = await poll();
+          failures = 0;
+        } catch (error) {
+          // A flaky call must not fail a long run; a lost sandbox or repeated failure does.
+          const transient = !(error instanceof DokployApiError) || !isLostLeaseError(error);
+          failures += 1;
+          if (!transient || failures >= MAX_CONSECUTIVE_POLL_FAILURES) throw error;
+          if (Date.now() - startedAt >= timeoutMs) {
+            timedOut = true;
+            break;
+          }
+          continue;
+        }
+        if (state.rc !== null) break;
+        if (!state.alive) {
+          crashed = true;
+          break;
+        }
+        if (Date.now() - startedAt >= timeoutMs) {
+          timedOut = true;
+          break;
+        }
+      }
+
+      if (timedOut) {
         const pid = shellQuote(files.pid);
         await client
           .exec(sandboxId, {
             cmd: `p=$(cat ${pid} 2>/dev/null); if [ -n "$p" ]; then kill -KILL -- -"$p" 2>/dev/null; pkill -KILL -P "$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; fi; true`,
+            timeoutMs: POLL_EXEC_TIMEOUT_MS,
           })
           .catch(() => undefined);
       }
 
-      const [stdout, stderr] = await Promise.all([
-        client.readBytes(sandboxId, files.stdout, streamed.streamedStdoutBytes),
-        client.readBytes(sandboxId, files.stderr, streamed.streamedStderrBytes),
-      ]);
+      const readStream = async (stream: "stdout" | "stderr"): Promise<string> => {
+        try {
+          const bytes = await client.readBytes(sandboxId, files[stream], state.sizes[stream]);
+          return Buffer.from(bytes).toString("utf8");
+        } catch (error) {
+          if (crashed) return "";
+          throw error;
+        }
+      };
+      const [stdout, stderr] = await Promise.all([readStream("stdout"), readStream("stderr")]);
+      if (crashed) {
+        return {
+          exitCode: 1,
+          timedOut: false,
+          signal: null,
+          stdout,
+          stderr: `${stderr}The command stopped without reporting an exit code (is setsid installed in the image?).\n`,
+        };
+      }
       return {
-        exitCode: streamed.timedOut ? TIMED_OUT_EXIT_CODE : streamed.exitCode,
-        timedOut: streamed.timedOut,
+        exitCode: timedOut ? TIMED_OUT_EXIT_CODE : (state.rc ?? 1),
+        timedOut,
         signal: null,
-        stdout: Buffer.from(stdout).toString("utf8"),
-        stderr: Buffer.from(stderr).toString("utf8"),
+        stdout,
+        stderr,
       };
     } catch (error) {
       if (error instanceof DokployApiError && isLostLeaseError(error)) {
@@ -445,7 +600,7 @@ const plugin = definePlugin({
       }
       throw error;
     } finally {
-      const doomed = [files.stdout, files.stderr, files.rc, files.pid, ...(stdinPath ? [stdinPath] : [])];
+      const doomed = [files.stdout, files.stderr, files.rc, files.rcTmp, files.pid, ...(stdinPath ? [stdinPath] : [])];
       await client.exec(sandboxId, { cmd: `rm -f -- ${doomed.map(shellQuote).join(" ")}` }).catch(() => undefined);
     }
   },

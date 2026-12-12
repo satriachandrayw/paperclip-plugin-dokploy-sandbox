@@ -42,7 +42,8 @@
   "scripts": {
     "build": "rm -rf dist && tsc",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run --config vitest.config.ts"
+    "test": "vitest run --config vitest.config.ts",
+    "smoke": "node scripts/live-smoke.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

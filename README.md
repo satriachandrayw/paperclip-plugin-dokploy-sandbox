@@ -10,7 +10,7 @@ The plugin registers a Paperclip sandbox provider with the key `dokploy`. For ev
 
 1. creates a Dokploy Sandbox (`sandbox.create`) and uses the returned `sandboxId` as the lease,
 2. copies the workspace in and out (`sandbox.writeFile`, `sandbox.readFile`, plus `tar` inside the sandbox),
-3. runs each command over Dokploy's streaming WebSocket and forwards the output to the Paperclip log live,
+3. runs each command detached in the sandbox, polls it with short calls and forwards new output to the Paperclip log every `pollIntervalMs`,
 4. removes the sandbox when the run ends (`sandbox.remove`).
 
 It talks to the Dokploy API directly. There is no bridge or extra service to deploy.
@@ -21,7 +21,7 @@ It talks to the Dokploy API directly. There is no bridge or extra service to dep
 2. **Pick where sandboxes run.** Sandboxes run on the Dokploy server by default. To run them elsewhere, [join a remote server](https://docs.dokploy.com/docs/core/remote-servers) to Dokploy and set `serverId` to its id. On Dokploy Cloud, or when Dokploy is set to "Remote Servers Only", a remote server is required. Prefer a server that does not host your applications.
 3. **Provide an image.** The `image` must be pullable by the server and follow [the sandbox contract](reference/SANDBOX-REQUIREMENTS.md):
    - `node` and every agent CLI your runs use (`claude`, `codex`, `gemini`, ...) on `PATH`,
-   - `sh`, `tar`, `sha256sum`, `wc`, `dd`, `tee` and `cat` (any normal Linux image has them),
+   - `sh`, `setsid`, `nohup`, `tar`, `sha256sum`, `base64`, `wc`, `tail`, `head`, `dd` and `cat` (any normal Linux image has them),
    - a writable `workdir` (default `/home/user`) and home directory. Commands run as a non-root user, so the image's user must own those.
 4. **Optional: gVisor.** For stronger isolation install [`runsc`](https://gvisor.dev/docs/user_guide/install/) on the server, register it as a Docker runtime with shared file access (see the Dokploy docs), and set `runtime` to `runsc`. The plugin keeps all its staging files under `workdir`, so it works with gVisor's in-memory `/tmp`.
 5. **Install the plugin** in Paperclip by package name (`paperclip-plugin-dokploy-sandbox`) and create an environment with `driver: "sandbox"` and `provider: "dokploy"` under Instance Settings, Environments. Paste the API key there: the manifest marks `apiKey` as a `secret-ref`, so Paperclip stores it as a company secret.
@@ -43,21 +43,21 @@ The environment's probe creates a sandbox, runs `node --version`, removes it, an
 | `networkMode` | no | `internet` | `internet` or `isolated` (no network at all). |
 | `runtime` | no | Docker default (`runc`) | Docker runtime, for example `runsc` for gVisor. |
 | `workdir` | no | `/home/user` | Working directory of the sandbox. Also holds the plugin's staging files in `<workdir>/.paperclip`. |
-| `timeoutMs` | no | `1800000` (30 min) | Default per-command timeout. |
+| `timeoutMs` | no | `1800000` (30 min) | Default per-command timeout. Not limited by Dokploy; may be anything up to `maxLifetimeMs`. |
+| `pollIntervalMs` | no | `2000` | How often a running command is polled for new output and its exit code (500 to 60000). |
 
 ## Dokploy limits and how the plugin works around them
 
 | Dokploy limit | Workaround |
 | --- | --- |
 | No stdin | Stdin is written to `<workdir>/.paperclip/stdin-<uuid>` with `writeFile`, redirected into the command with `< file`, and deleted afterwards. |
-| `sandbox.exec` allows at most 10 minutes per command | Every command runs through the streaming WebSocket (`/sandbox-exec`), which has no such cap. The HTTP `exec` is used only for short helper commands. |
-| Output is capped at 1 MiB per stream | The command is wrapped so stdout and stderr are also written to files in `<workdir>/.paperclip`. The files are read back and returned, so the result is byte-exact (NUL bytes included) and not limited to 1 MiB. The streamed text is used only for the live log. |
+| No Dokploy call runs longer than 10 minutes (`sandbox.exec` and the WebSocket both reject a larger `timeoutMs`) | Commands run detached (`setsid nohup sh -c ... &`) and the plugin polls with short `sandbox.exec` calls (60 s each) every `pollIntervalMs` until the command writes its exit code to a file. The command's own `timeoutMs` is enforced by the plugin, and every `timeoutMs` sent to Dokploy is clamped to 10 minutes. Output reaches the log at the poll cadence, not instantly. |
+| Output is capped at 1 MiB per stream | The command is wrapped so stdout and stderr are also written to files in `<workdir>/.paperclip`. The files are read back and returned, so the result is byte-exact (NUL bytes included) and not limited to 1 MiB. Each poll also returns the bytes added since the last poll (at most 256 KiB per stream), which are forwarded to the log. |
 | Files are capped at 10 MiB per call | Files over 8 MiB are moved as numbered parts. Uploads are joined with one `cat` and checked with `sha256sum` against the local hash before they count as written. Downloads are split with `dd`, read part by part and checked against the sandbox's `sha256sum`. |
 | Inactivity timeout (5 minutes by default) | `sandbox.setTimeout` is called before every command. Errors from it are ignored. |
 | Each call on a remote server opens an SSH connection | At most 4 file transfers are in flight at once. |
-| A WebSocket runs one command at a time | A fresh socket is opened per command. |
 | `/tmp` is in memory under gVisor and invisible to `writeFile` | All staging files live under `workdir`. |
-| A timed-out command must not linger | The WebSocket call passes `timeoutMs` so Dokploy kills the command's process tree. The plugin then also kills the wrapper's process group and returns `timedOut: true` with exit code 124. |
+| A timed-out command must not linger | When `timeoutMs` passes the plugin kills the command's process group and returns `timedOut: true` with exit code 124. |
 
 The plugin never logs the API key or puts it in an error message, a command line or a file inside the sandbox.
 
@@ -77,7 +77,17 @@ npm test
 npm run build
 ```
 
-Tests use an in-process fake of the Dokploy API and its WebSocket. They run real `sh` and `tar` locally, so they need a POSIX system. The WebSocket client is Node's built-in `WebSocket` (Node 24 or newer), which accepts the `x-api-key` header, so the package has no WebSocket dependency.
+Tests use an in-process fake of the Dokploy API. They run real `sh`, `setsid` and `tar` locally, so they need a Linux system.
+
+## Live check
+
+After `npm run build`, run the plugin against your own Dokploy. It creates one sandbox, runs a few commands (echo, NUL bytes, stdin, 2 MiB of output, a 5 s timeout) and releases it. It never prints the API key.
+
+```bash
+DOKPLOY_URL=https://dokploy.example.com DOKPLOY_API_KEY=... npm run smoke
+```
+
+Optional: `DOKPLOY_SERVER_ID`, `SMOKE_IMAGE` (default `node:22-slim`), `SMOKE_WORKDIR` (a directory the image's user can write) and `SMOKE_LONG=1` to also run an 11 minute command that proves the 10 minute Dokploy cap is worked around.
 
 ## Reference material
 

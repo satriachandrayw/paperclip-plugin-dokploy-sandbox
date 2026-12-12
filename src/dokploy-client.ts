@@ -8,10 +8,6 @@ import type {
   DokployExecRequest,
   DokployExecResult,
   DokploySandboxInfo,
-  DokployStreamExecRequest,
-  DokployStreamExecResult,
-  SocketFactory,
-  SocketLike,
 } from "./types.js";
 
 /** Largest single file transfer; larger files are moved as numbered parts. */
@@ -25,8 +21,8 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 120_000;
 const CREATE_REQUEST_TIMEOUT_MS = 300_000;
 const EXEC_REQUEST_MARGIN_MS = 30_000;
 const DEFAULT_EXEC_TIMEOUT_MS = 60_000;
-const MAX_HTTP_EXEC_TIMEOUT_MS = 600_000;
-const STREAM_GUARD_MS = 30_000;
+/** Dokploy runs no single exec call longer than this. */
+export const MAX_DOKPLOY_EXEC_TIMEOUT_MS = 600_000;
 const DD_BLOCK_BYTES = 1024 * 1024;
 
 export class DokployApiError extends Error {
@@ -98,18 +94,8 @@ export async function runPool(count: number, concurrency: number, work: (index: 
 export interface DokployClientOptions {
   config: Pick<DokployDriverConfig, "dokployUrl" | "apiKey" | "workdir">;
   fetch?: typeof fetch;
-  socketFactory?: SocketFactory;
   requestTimeoutMs?: number;
   maxConcurrentTransfers?: number;
-  streamGuardMs?: number;
-}
-
-function defaultSocketFactory(url: string, init: { headers: Record<string, string> }): SocketLike {
-  // Node's built-in WebSocket (undici) accepts a headers option, which is how the
-  // x-api-key header reaches the handshake without an extra dependency.
-  const Ctor = (globalThis as unknown as { WebSocket?: new (url: string, init: unknown) => SocketLike }).WebSocket;
-  if (!Ctor) throw new Error("This Node.js runtime has no built-in WebSocket (Node 22 or newer is required).");
-  return new Ctor(url, { headers: init.headers });
 }
 
 export function createDokployClient(options: DokployClientOptions) {
@@ -117,10 +103,8 @@ export function createDokployClient(options: DokployClientOptions) {
   const baseUrl = options.config.dokployUrl.trim().replace(/\/+$/, "");
   const stagingDir = path.posix.join(options.config.workdir, ".paperclip");
   const fetchImpl: typeof fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
-  const socketFactory = options.socketFactory ?? defaultSocketFactory;
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const transferParallelism = options.maxConcurrentTransfers ?? MAX_CONCURRENT_TRANSFERS;
-  const streamGuardMs = options.streamGuardMs ?? STREAM_GUARD_MS;
   const limit = createLimiter(transferParallelism);
 
   function redact(text: string): string {
@@ -194,7 +178,8 @@ export function createDokployClient(options: DokployClientOptions) {
 
   async function exec(sandboxId: string, req: DokployExecRequest): Promise<DokployExecResult> {
     const procedure = "sandbox.exec";
-    const timeoutMs = Math.min(req.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS, MAX_HTTP_EXEC_TIMEOUT_MS);
+    // The one place every exec timeoutMs is clamped to what Dokploy accepts.
+    const timeoutMs = Math.max(1, Math.min(req.timeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS, MAX_DOKPLOY_EXEC_TIMEOUT_MS));
     const text = await limit(() =>
       request("POST", procedure, {
         body: {
@@ -393,102 +378,6 @@ export function createDokployClient(options: DokployClientOptions) {
     return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
   }
 
-  function streamUrl(sandboxId: string): string {
-    const wsBase = baseUrl.replace(/^http/i, "ws");
-    return `${wsBase}/sandbox-exec?${new URLSearchParams({ sandboxId }).toString()}`;
-  }
-
-  function decodeMessage(data: unknown): string | null {
-    if (typeof data === "string") return data;
-    if (data instanceof ArrayBuffer) return Buffer.from(data).toString("utf8");
-    if (ArrayBuffer.isView(data)) return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString("utf8");
-    return null;
-  }
-
-  function execStream(sandboxId: string, req: DokployStreamExecRequest): Promise<DokployStreamExecResult> {
-    const procedure = "sandbox-exec";
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      let socket: SocketLike | undefined;
-      let stdoutBytes = 0;
-      let stderrBytes = 0;
-      const result = (exitCode: number, timedOut: boolean): DokployStreamExecResult => ({
-        exitCode,
-        timedOut,
-        streamedStdoutBytes: stdoutBytes,
-        streamedStderrBytes: stderrBytes,
-      });
-      const finish = (settle: () => void) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(guard);
-        try {
-          socket?.close();
-        } catch {
-          // already closed
-        }
-        settle();
-      };
-      // Dokploy enforces timeoutMs itself; this only covers a server that never answers.
-      const guard = setTimeout(
-        () => finish(() => resolve(result(124, true))),
-        req.timeoutMs + streamGuardMs,
-      );
-      try {
-        socket = socketFactory(streamUrl(sandboxId), { headers: { "x-api-key": apiKey } });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        finish(() => reject(apiError(procedure, 0, `could not open the WebSocket (${message})`)));
-        return;
-      }
-      socket.addEventListener("open", () => {
-        try {
-          socket?.send(JSON.stringify({ type: "exec", cmd: req.cmd, timeoutMs: req.timeoutMs }));
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          finish(() => reject(apiError(procedure, 0, `could not send the command (${message})`)));
-        }
-      });
-      socket.addEventListener("message", (event: { data?: unknown }) => {
-        const raw = decodeMessage(event.data);
-        if (raw === null) return;
-        let message: unknown;
-        try {
-          message = JSON.parse(raw);
-        } catch {
-          return;
-        }
-        if (!isRecord(message)) return;
-        const type = message.type;
-        const data = message.data;
-        if ((type === "stdout" || type === "stderr") && typeof data === "string") {
-          const bytes = Buffer.byteLength(data, "utf8");
-          if (type === "stdout") stdoutBytes += bytes;
-          else stderrBytes += bytes;
-          try {
-            req.onOutput?.(type, data);
-          } catch {
-            // a failing log sink must not abort the command
-          }
-        } else if (type === "exit") {
-          const timedOut = message.timedOut === true;
-          const exitCode = typeof message.exitCode === "number" ? message.exitCode : timedOut ? 124 : 1;
-          finish(() => resolve(result(exitCode, timedOut)));
-        } else if (type === "error") {
-          const detail = typeof message.message === "string" ? message.message : "the server reported an error";
-          finish(() => reject(apiError(procedure, 0, detail)));
-        }
-      });
-      socket.addEventListener("error", (event: { message?: unknown }) => {
-        const detail = typeof event?.message === "string" ? event.message : "connection error";
-        finish(() => reject(apiError(procedure, 0, `WebSocket failed (${detail})`)));
-      });
-      socket.addEventListener("close", () => {
-        finish(() => reject(apiError(procedure, 0, "the connection closed before the command finished")));
-      });
-    });
-  }
-
   return {
     async createSandbox(input: DokployCreateSandboxInput): Promise<DokployCreateSandboxResult> {
       const procedure = "sandbox.create";
@@ -538,7 +427,6 @@ export function createDokployClient(options: DokployClientOptions) {
 
     exec,
     runChecked,
-    execStream,
     writeFile,
     readFile,
     uploadFile,

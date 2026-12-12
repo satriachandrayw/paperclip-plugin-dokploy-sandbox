@@ -47,6 +47,8 @@ class FakeDokploy {
   failures = new Map<string, number>();
   status = "running";
   execOverride: ((cmd: string) => Record<string, unknown> | undefined) | null = null;
+  execCommands: string[] = [];
+  execTimeouts: unknown[] = [];
 
   fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = new URL(String(input));
@@ -67,6 +69,9 @@ class FakeDokploy {
       case "sandbox.remove":
         return json({ success: true });
       case "sandbox.exec": {
+        this.execCommands.push(String(body.cmd));
+        this.execTimeouts.push(body.timeoutMs);
+        if (String(body.cmd).startsWith("setsid ")) events.push("launch");
         const override = this.execOverride?.(String(body.cmd));
         if (override) return json(override);
         const result = await runShell(String(body.cmd), body.cwd as string | undefined);
@@ -94,56 +99,8 @@ class FakeDokploy {
   }
 }
 
-/** Stands in for Dokploy's /sandbox-exec socket: runs the command with a real shell and enforces timeoutMs. */
-class FakeWebSocket {
-  static connections: Array<{ url: string; headers: Record<string, string> }> = [];
-  static commands: string[] = [];
-  private listeners: Record<string, Array<(event: unknown) => void>> = {};
-
-  constructor(url: string, init: { headers: Record<string, string> }) {
-    FakeWebSocket.connections.push({ url, headers: init.headers });
-    setTimeout(() => this.emit("open", {}), 0);
-  }
-
-  addEventListener(type: string, listener: (event: unknown) => void): void {
-    (this.listeners[type] ??= []).push(listener);
-  }
-
-  close(): void {}
-
-  send(raw: string): void {
-    const message = JSON.parse(raw) as { type: string; cmd: string; timeoutMs: number };
-    events.push("ws:exec");
-    FakeWebSocket.commands.push(message.cmd);
-    const child = spawn("sh", ["-c", message.cmd], { detached: true });
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        process.kill(-child.pid!, "SIGKILL");
-      } catch {
-        // already gone
-      }
-    }, message.timeoutMs);
-    const forward = (type: "stdout" | "stderr") => (chunk: Buffer) =>
-      this.emit("message", { data: JSON.stringify({ type, data: chunk.toString("utf8") }) });
-    child.stdout.on("data", forward("stdout"));
-    child.stderr.on("data", forward("stderr"));
-    child.on("close", (code) => {
-      clearTimeout(timer);
-      this.emit("message", {
-        data: JSON.stringify({ type: "exit", exitCode: timedOut ? 124 : (code ?? 1), timedOut }),
-      });
-    });
-  }
-
-  private emit(type: string, event: unknown): void {
-    for (const listener of this.listeners[type] ?? []) listener(event);
-  }
-}
-
 function config(overrides: Record<string, unknown> = {}): Record<string, unknown> {
-  return { dokployUrl: "https://dokploy.test", apiKey: KEY, image: "node:24", workdir, ...overrides };
+  return { dokployUrl: "https://dokploy.test", apiKey: KEY, image: "node:24", workdir, pollIntervalMs: 50, ...overrides };
 }
 
 function lease(id = "sbx-1") {
@@ -172,10 +129,7 @@ describe("Dokploy sandbox provider plugin", () => {
     workdir = path.join(tmp, "home");
     fake = new FakeDokploy();
     events.length = 0;
-    FakeWebSocket.connections = [];
-    FakeWebSocket.commands = [];
     vi.stubGlobal("fetch", fake.fetch);
-    vi.stubGlobal("WebSocket", FakeWebSocket);
     vi.resetModules();
     plugin = (await import("./plugin.js")).default;
   });
@@ -215,6 +169,7 @@ describe("Dokploy sandbox provider plugin", () => {
         runtime: null,
         workdir: "/home/user",
         timeoutMs: 1_800_000,
+        pollIntervalMs: 2000,
       },
     });
   });
@@ -457,7 +412,9 @@ describe("Dokploy sandbox provider plugin", () => {
     expect(stdinWrites).toHaveLength(1);
     expect(stdinWrites[0]!.body.encoding).toBe("base64");
     expect(Buffer.from(String(stdinWrites[0]!.body.content), "base64").toString("utf8")).toBe("hello from stdin\n");
-    expect(FakeWebSocket.commands[0]).toContain(`< '${String(stdinWrites[0]!.body.path)}'`);
+    const launch = fake.execCommands.find((cmd) => cmd.startsWith("setsid "))!;
+    expect(launch).toContain(String(stdinWrites[0]!.body.path));
+    expect(launch).toContain(" < ");
     const leftovers = await fs.readdir(path.join(workdir, ".paperclip"));
     expect(leftovers.filter((name) => name.startsWith("stdin-") || name.startsWith("out-"))).toEqual([]);
   });
@@ -486,7 +443,7 @@ describe("Dokploy sandbox provider plugin", () => {
     await execute({ config: config({ inactivityTimeoutMs: 900_000 }) });
     await execute({ config: config({ inactivityTimeoutMs: 900_000 }) });
 
-    const wsIndexes = events.flatMap((event, index) => (event === "ws:exec" ? [index] : []));
+    const wsIndexes = events.flatMap((event, index) => (event === "launch" ? [index] : []));
     expect(wsIndexes).toHaveLength(2);
     let previous = -1;
     for (const index of wsIndexes) {
@@ -518,17 +475,57 @@ describe("Dokploy sandbox provider plugin", () => {
     expect(result?.stderr.trim()).toBe(tmp);
   });
 
-  it("execute connects with the api key header and forwards live output to the logger", async () => {
+  it("execute forwards new output while polling", async () => {
     const logger = noopLogger();
     await plugin.definition.setup?.({ logger } as never);
+    logger.info.mockClear();
 
-    await execute({ command: "sh", args: ["-c", "echo out-line; echo err-line >&2"] });
+    const result = await execute({
+      command: "sh",
+      args: ["-c", "echo first; echo err-line >&2; sleep 1; echo second"],
+    });
 
-    expect(FakeWebSocket.connections).toEqual([
-      { url: "wss://dokploy.test/sandbox-exec?sandboxId=sbx-1", headers: { "x-api-key": KEY } },
+    expect(result).toMatchObject({ exitCode: 0, stdout: "first\nsecond\n", stderr: "err-line\n" });
+    expect(logger.info.mock.calls.map((call) => call[0])).toEqual([
+      "[dokploy exec stdout] first",
+      "[dokploy exec stdout] second",
     ]);
-    expect(logger.info).toHaveBeenCalledWith("[dokploy exec stdout] out-line");
-    expect(logger.warn).toHaveBeenCalledWith("[dokploy exec stderr] err-line");
+    expect(logger.warn.mock.calls.map((call) => call[0])).toEqual(["[dokploy exec stderr] err-line"]);
+    const polls = fake.execCommands.filter((cmd) => cmd.includes("kill -0"));
+    expect(polls.length).toBeGreaterThan(2);
+    // later polls ask only for bytes after what was already forwarded
+    expect(polls.some((cmd) => /tail -c \+7 /.test(cmd))).toBe(true);
+  });
+
+  it("execute runs a command longer than the Dokploy exec limit by polling", async () => {
+    const result = await execute({
+      command: "sh",
+      args: ["-c", "sleep 1; echo done"],
+      timeoutMs: 1_800_000,
+    });
+
+    expect(result).toMatchObject({ exitCode: 0, timedOut: false, stdout: "done\n" });
+    expect(fake.execCommands.filter((cmd) => cmd.includes("kill -0")).length).toBeGreaterThanOrEqual(2);
+    for (const timeout of fake.execTimeouts) {
+      expect(Number(timeout)).toBeLessThanOrEqual(600_000);
+    }
+    expect(fake.execCommands.some((cmd) => cmd.startsWith("setsid nohup sh -c "))).toBe(true);
+  });
+
+  it("execute reads the exit code from the rc file", async () => {
+    const result = await execute({ command: "sh", args: ["-c", "echo oops >&2; exit 7"] });
+
+    expect(result).toEqual({ exitCode: 7, timedOut: false, signal: null, stdout: "", stderr: "oops\n" });
+  });
+
+  it("execute reports a command that died without writing an rc file", async () => {
+    fake.execOverride = (cmd) =>
+      cmd.startsWith("setsid ") ? { stdout: "999999\n", stderr: "", exitCode: 0, timedOut: false, truncated: false } : undefined;
+
+    const result = await execute();
+
+    expect(result).toMatchObject({ exitCode: 1, timedOut: false });
+    expect(result?.stderr).toContain("without reporting an exit code");
   });
 
   it("execute does not log bridge-channel traffic and strips its marker variable", async () => {

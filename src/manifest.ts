@@ -85,7 +85,14 @@ const manifest: PaperclipPluginManifestV1 = {
           timeoutMs: {
             type: "number",
             default: 1800000,
-            description: "Default per-command timeout.",
+            description: "Default per-command timeout. May be anything up to maxLifetimeMs.",
+          },
+          pollIntervalMs: {
+            type: "number",
+            default: 2000,
+            minimum: 500,
+            description:
+              "How often a running command is polled for new output and its exit code. Live log lines arrive at this cadence.",
           },
         },
         required: ["dokployUrl", "apiKey", "image"],

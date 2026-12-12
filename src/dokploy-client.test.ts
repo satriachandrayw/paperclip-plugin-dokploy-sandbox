@@ -7,11 +7,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DokployApiError,
   MAX_CONCURRENT_TRANSFERS,
+  MAX_DOKPLOY_EXEC_TIMEOUT_MS,
   TRANSFER_PART_BYTES,
   bufferSource,
   createDokployClient,
 } from "./dokploy-client.js";
-import type { SocketFactory, SocketLike } from "./types.js";
 
 const KEY = "test-secret-key-123";
 const MIB = 1024 * 1024;
@@ -92,40 +92,10 @@ class FakeDokploy {
   }
 }
 
-class ScriptedSocket implements SocketLike {
-  static seen: Array<{ url: string; headers: Record<string, string> }> = [];
-  private listeners: Record<string, Array<(event: unknown) => void>> = {};
-  sent: unknown[] = [];
-
-  constructor(
-    url: string,
-    init: { headers: Record<string, string> },
-    private readonly replies: unknown[],
-  ) {
-    ScriptedSocket.seen.push({ url, headers: init.headers });
-    setTimeout(() => this.emit("open", {}), 0);
-  }
-
-  addEventListener(type: string, listener: (event: unknown) => void): void {
-    (this.listeners[type] ??= []).push(listener);
-  }
-
-  send(data: string): void {
-    this.sent.push(JSON.parse(data));
-    for (const reply of this.replies) this.emit("message", { data: JSON.stringify(reply) });
-  }
-
-  close(): void {}
-
-  private emit(type: string, event: unknown): void {
-    for (const listener of this.listeners[type] ?? []) listener(event);
-  }
-}
-
 let tmp: string;
 let fake: FakeDokploy;
 
-function clientFor(overrides: { socketFactory?: SocketFactory; maxConcurrentTransfers?: number } = {}) {
+function clientFor(overrides: { maxConcurrentTransfers?: number } = {}) {
   return createDokployClient({
     config: { dokployUrl: "https://dokploy.test/", apiKey: KEY, workdir: path.join(tmp, "home") },
     fetch: fake.fetch as typeof fetch,
@@ -143,7 +113,6 @@ describe("Dokploy client", () => {
   beforeEach(async () => {
     tmp = await fs.mkdtemp(path.join(os.tmpdir(), "dokploy-client-test-"));
     fake = new FakeDokploy();
-    ScriptedSocket.seen = [];
   });
 
   afterEach(async () => {
@@ -151,9 +120,7 @@ describe("Dokploy client", () => {
   });
 
   it("sends the api key header on every call", async () => {
-    const socketFactory: SocketFactory = (url, init) =>
-      new ScriptedSocket(url, init, [{ type: "stdout", data: "hi\n" }, { type: "exit", exitCode: 0, timedOut: false }]);
-    const client = clientFor({ socketFactory });
+    const client = clientFor();
     const file = path.join(tmp, "f.txt");
 
     await client.createSandbox({
@@ -173,16 +140,11 @@ describe("Dokploy client", () => {
     await client.readFile("sbx-1", file);
     await client.killSandbox("sbx-1");
     await client.removeSandbox("sbx-1");
-    const streamed = await client.execStream("sbx-1", { cmd: "echo hi", timeoutMs: 5_000 });
 
     expect(fake.calls).toHaveLength(8);
     for (const call of fake.calls) {
       expect(call.headers.get("x-api-key")).toBe(KEY);
     }
-    expect(ScriptedSocket.seen).toEqual([
-      { url: "wss://dokploy.test/sandbox-exec?sandboxId=sbx-1", headers: { "x-api-key": KEY } },
-    ]);
-    expect(streamed).toEqual({ exitCode: 0, timedOut: false, streamedStdoutBytes: 3, streamedStderrBytes: 0 });
     expect(fake.callsTo("sandbox.one")[0]).toMatchObject({ method: "GET", query: { sandboxId: "sbx-1" } });
     expect(fake.callsTo("sandbox.create")[0]).toMatchObject({ method: "POST" });
   });
@@ -320,22 +282,16 @@ describe("Dokploy client", () => {
     expect(peak).toBe(4);
   });
 
-  it("maps http to ws for local instances and cuts off a server that never answers", async () => {
-    const urls: string[] = [];
-    const socketFactory: SocketFactory = (url, init) => {
-      urls.push(url);
-      return new ScriptedSocket(url, init, []);
-    };
-    const local = createDokployClient({
-      config: { dokployUrl: "http://localhost:3000", apiKey: KEY, workdir: "/home/user" },
-      socketFactory,
-      streamGuardMs: 20,
-    });
+  it("never sends a timeoutMs above 600000 to Dokploy", async () => {
+    const client = clientFor();
 
-    const result = await local.execStream("sbx-9", { cmd: "sleep 100", timeoutMs: 20 });
+    await client.exec("sbx-1", { cmd: "true", timeoutMs: 1_800_000 });
+    await client.exec("sbx-1", { cmd: "true", timeoutMs: 600_000 });
+    await client.exec("sbx-1", { cmd: "true", timeoutMs: 86_400_000 });
+    await client.exec("sbx-1", { cmd: "true" });
 
-    expect(urls).toEqual(["ws://localhost:3000/sandbox-exec?sandboxId=sbx-9"]);
-    // A server that never answers is cut off after timeoutMs plus the guard and reported as timed out.
-    expect(result).toMatchObject({ exitCode: 124, timedOut: true });
+    const sent = fake.callsTo("sandbox.exec").map((call) => call.body.timeoutMs);
+    expect(sent).toEqual([600_000, 600_000, 600_000, 60_000]);
+    expect(MAX_DOKPLOY_EXEC_TIMEOUT_MS).toBe(600_000);
   });
 });

@@ -8,6 +8,9 @@ const DEFAULT_NETWORK_MODE = "internet";
 const DEFAULT_WORKDIR = "/home/user";
 const DEFAULT_TIMEOUT_MS = 1_800_000;
 const MAX_TIMEOUT_MS = 86_400_000;
+const DEFAULT_POLL_INTERVAL_MS = 2_000;
+const MIN_POLL_INTERVAL_MS = 500;
+const MAX_POLL_INTERVAL_MS = 60_000;
 const LOCALHOST_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 
 function readTrimmedString(value: unknown): string | null {
@@ -44,6 +47,7 @@ export function parseDokployDriverConfig(raw: Record<string, unknown>): DokployD
     runtime: readTrimmedString(raw.runtime),
     workdir: readTrimmedString(raw.workdir) ?? DEFAULT_WORKDIR,
     timeoutMs: readInteger(raw.timeoutMs, DEFAULT_TIMEOUT_MS),
+    pollIntervalMs: readInteger(raw.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS),
   };
 }
 
@@ -101,8 +105,12 @@ export function validateDokployDriverConfig(config: DokployDriverConfig): string
     errors.push("workdir must be an absolute POSIX path.");
   }
 
-  if (config.timeoutMs < 1 || config.timeoutMs > MAX_TIMEOUT_MS) {
-    errors.push("timeoutMs must be between 1 and 86400000.");
+  if (config.timeoutMs < 1 || config.timeoutMs > Math.max(config.maxLifetimeMs, 1)) {
+    errors.push("timeoutMs must be between 1 and maxLifetimeMs.");
+  }
+
+  if (config.pollIntervalMs < MIN_POLL_INTERVAL_MS || config.pollIntervalMs > MAX_POLL_INTERVAL_MS) {
+    errors.push("pollIntervalMs must be between 500 and 60000.");
   }
 
   return errors;
