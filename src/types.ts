@@ -10,6 +10,7 @@ export interface DokployDriverConfig {
   networkMode: string;
   runtime: string | null;
   workdir: string;
+  stagingDir: string;
   timeoutMs: number;
   pollIntervalMs: number;
 }

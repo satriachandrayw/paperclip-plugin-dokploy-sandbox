@@ -45,7 +45,7 @@ function clientFor(rawConfig: Record<string, unknown>) {
 }
 
 function stagingDirFor(config: DokployDriverConfig): string {
-  return path.posix.join(config.workdir, ".paperclip");
+  return config.stagingDir;
 }
 
 function leaseFor(sandboxId: string, remoteCwd: string, extra: Record<string, unknown> = {}): PluginEnvironmentLease {
@@ -133,7 +133,7 @@ function fileSyncContextFor(
 
 const preparedStagingDirs = new Set<string>();
 
-/** Creates `<workdir>/.paperclip` as the sandbox user once per sandbox, so later files are writable by it. */
+/** Creates the staging directory as the sandbox user once per sandbox, so later files are writable by it. */
 async function ensureStagingDir(client: DokployClient, sandboxId: string, stagingDir: string): Promise<void> {
   const key = `${sandboxId}:${stagingDir}`;
   if (preparedStagingDirs.has(key)) return;

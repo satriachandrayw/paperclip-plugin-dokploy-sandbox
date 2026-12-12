@@ -6,6 +6,7 @@ const DEFAULT_INACTIVITY_TIMEOUT_MS = 1_800_000;
 const DEFAULT_MAX_LIFETIME_MS = 86_400_000;
 const DEFAULT_NETWORK_MODE = "internet";
 const DEFAULT_WORKDIR = "/home/user";
+const DEFAULT_STAGING_DIR = "/var/tmp/paperclip-dokploy-sandbox";
 const DEFAULT_TIMEOUT_MS = 1_800_000;
 const MAX_TIMEOUT_MS = 86_400_000;
 const DEFAULT_POLL_INTERVAL_MS = 2_000;
@@ -92,6 +93,7 @@ export function parseDokployDriverConfig(raw: Record<string, unknown>): DokployD
     networkMode: readTrimmedString(raw.networkMode) ?? DEFAULT_NETWORK_MODE,
     runtime: readTrimmedString(raw.runtime),
     workdir: readTrimmedString(raw.workdir) ?? DEFAULT_WORKDIR,
+    stagingDir: readTrimmedString(raw.stagingDir) ?? DEFAULT_STAGING_DIR,
     timeoutMs: readInteger(raw.timeoutMs, DEFAULT_TIMEOUT_MS),
     pollIntervalMs: readInteger(raw.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS),
   };
@@ -149,6 +151,13 @@ export function validateDokployDriverConfig(config: DokployDriverConfig): string
 
   if (!config.workdir.startsWith("/")) {
     errors.push("workdir must be an absolute POSIX path.");
+  }
+
+  // Paperclip manages <cwd>/.paperclip itself, so staging must stay outside the worktree.
+  const stagingDir = config.stagingDir.replace(/\/+$/, "");
+  const workdir = config.workdir.replace(/\/+$/, "");
+  if (!stagingDir.startsWith("/") || stagingDir === workdir || stagingDir.startsWith(`${workdir}/`)) {
+    errors.push("stagingDir must be an absolute path outside workdir.");
   }
 
   if (config.timeoutMs < 1 || config.timeoutMs > Math.max(config.maxLifetimeMs, 1)) {
