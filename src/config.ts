@@ -12,6 +12,7 @@ const DEFAULT_POLL_INTERVAL_MS = 2_000;
 const MIN_POLL_INTERVAL_MS = 500;
 const MAX_POLL_INTERVAL_MS = 60_000;
 const LOCALHOST_HOSTNAMES = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+const PRIVATE_HOST_SUFFIXES = [".internal", ".local", ".lan", ".home.arpa"];
 
 function readTrimmedString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
@@ -29,8 +30,53 @@ function readInteger(value: unknown, fallback: number): number {
   return Math.trunc(readNumber(value, fallback));
 }
 
-function isLocalHost(url: URL): boolean {
-  return LOCALHOST_HOSTNAMES.has(url.hostname);
+function parseIpv4(hostname: string): number[] | null {
+  const parts = hostname.split(".");
+  if (parts.length !== 4) return null;
+
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet > 255) return null;
+    octets.push(octet);
+  }
+
+  return octets;
+}
+
+function isPrivateIpv4(hostname: string): boolean {
+  const octets = parseIpv4(hostname);
+  if (!octets) return false;
+
+  const [a, b] = octets;
+  return (
+    a === 10 ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    (a === 127) ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168)
+  );
+}
+
+function isPrivateIpv6(hostname: string): boolean {
+  const bare = hostname.startsWith("[") && hostname.endsWith("]") ? hostname.slice(1, -1) : hostname;
+  const firstGroup = bare.split(":")[0];
+  if (!/^[0-9a-f]{1,4}$/i.test(firstGroup)) return false;
+
+  const value = Number.parseInt(firstGroup, 16);
+  const firstByte = value >> 8;
+  return (firstByte & 0xfe) === 0xfc || (value & 0xffc0) === 0xfe80;
+}
+
+function isPrivateHost(url: URL): boolean {
+  const hostname = url.hostname.toLowerCase();
+  if (LOCALHOST_HOSTNAMES.has(hostname)) return true;
+  if (hostname.includes(":")) return isPrivateIpv6(hostname);
+  if (isPrivateIpv4(hostname)) return true;
+  if (!hostname.includes(".")) return true;
+  return PRIVATE_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
 }
 
 export function parseDokployDriverConfig(raw: Record<string, unknown>): DokployDriverConfig {
@@ -59,8 +105,8 @@ export function validateDokployDriverConfig(config: DokployDriverConfig): string
   } else {
     try {
       const url = new URL(config.dokployUrl);
-      if (url.protocol !== "https:" && !(url.protocol === "http:" && isLocalHost(url))) {
-        errors.push("dokployUrl must use HTTPS unless it points at localhost.");
+      if (url.protocol !== "https:" && !(url.protocol === "http:" && isPrivateHost(url))) {
+        errors.push("dokployUrl must use HTTPS unless it points at localhost or a private network address.");
       } else if (url.username || url.password) {
         errors.push("dokployUrl must not contain credentials.");
       }

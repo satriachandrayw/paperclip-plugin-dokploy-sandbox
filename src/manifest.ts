@@ -29,7 +29,8 @@ const manifest: PaperclipPluginManifestV1 = {
           dokployUrl: {
             type: "string",
             format: "uri",
-            description: "Base URL of the Dokploy instance. Must be https unless it points at localhost.",
+            description:
+              "Base URL of the Dokploy instance. Must be https unless it points at localhost or a private network address. With http the API key travels unencrypted inside that network.",
           },
           apiKey: {
             type: "string",
