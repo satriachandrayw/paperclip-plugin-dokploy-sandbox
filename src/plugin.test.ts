@@ -402,7 +402,7 @@ describe("Dokploy sandbox provider plugin", () => {
     await expect(plugin.definition.onEnvironmentDestroyLease?.(params)).rejects.toThrow(/sandbox\.remove/);
   });
 
-  it("stop kills the sandbox and returns a receipt", async () => {
+  it("stop removes the sandbox and returns a destroyed receipt", async () => {
     const receipt = await plugin.definition.onEnvironmentStopLease?.({
       driverKey: "dokploy",
       companyId: "company-1",
@@ -411,9 +411,23 @@ describe("Dokploy sandbox provider plugin", () => {
       config: config(),
     } as never);
 
-    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "stopped" });
+    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "destroyed" });
     expect(fake.callsTo("sandbox.kill")).toHaveLength(1);
-    expect(fake.callsTo("sandbox.remove")).toHaveLength(0);
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(1);
+  });
+
+  it("stop throws and returns no receipt when remove fails", async () => {
+    fake.failures.set("sandbox.remove", 502);
+    await expect(
+      plugin.definition.onEnvironmentStopLease?.({
+        driverKey: "dokploy",
+        companyId: "company-1",
+        environmentId: "env-1",
+        providerLeaseId: "sbx-1",
+        config: config(),
+      } as never),
+    ).rejects.toThrow(/sandbox\.remove/);
+    expect(fake.callsTo("sandbox.kill")).toHaveLength(1);
   });
 
   it("probe creates a sandbox, reports the node version and removes the sandbox", async () => {

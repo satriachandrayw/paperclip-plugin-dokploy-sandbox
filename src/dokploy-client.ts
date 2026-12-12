@@ -11,9 +11,15 @@ import type {
 } from "./types.js";
 
 /** Largest single file transfer; larger files are moved as numbered parts. */
-export const TRANSFER_PART_BYTES = 8 * 1024 * 1024;
-/** Dokploy caps a single readFile/writeFile at 10 MiB. */
-export const DOKPLOY_MAX_FILE_BYTES = 10 * 1024 * 1024;
+export const TRANSFER_PART_BYTES = 4 * 1024 * 1024;
+/**
+ * Dokploy rejects request bodies over about 10 MiB (413). The cap is on the encoded request body,
+ * not the raw file: measured live, a 7 MiB file (9.3 MiB as base64) is accepted and an 8 MiB file
+ * (10.7 MiB as base64) is refused, so the limit sits between 9.3 and 10.7 MiB.
+ */
+export const DOKPLOY_MAX_REQUEST_BYTES = 10 * 1024 * 1024;
+/** Largest base64 content writeFile sends; leaves room under the cap for the JSON envelope. */
+const MAX_ENCODED_CONTENT_BYTES = 9 * 1024 * 1024;
 /** Each call on a remote server opens an SSH connection on Dokploy's side. */
 export const MAX_CONCURRENT_TRANSFERS = 4;
 
@@ -92,7 +98,7 @@ export async function runPool(count: number, concurrency: number, work: (index: 
 }
 
 export interface DokployClientOptions {
-  config: Pick<DokployDriverConfig, "dokployUrl" | "apiKey" | "workdir">;
+  config: Pick<DokployDriverConfig, "dokployUrl" | "apiKey" | "workdir" | "stagingDir">;
   fetch?: typeof fetch;
   requestTimeoutMs?: number;
   maxConcurrentTransfers?: number;
@@ -101,7 +107,7 @@ export interface DokployClientOptions {
 export function createDokployClient(options: DokployClientOptions) {
   const { apiKey } = options.config;
   const baseUrl = options.config.dokployUrl.trim().replace(/\/+$/, "");
-  const stagingDir = path.posix.join(options.config.workdir, ".paperclip");
+  const stagingDir = options.config.stagingDir;
   const fetchImpl: typeof fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
   const requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
   const transferParallelism = options.maxConcurrentTransfers ?? MAX_CONCURRENT_TRANSFERS;
@@ -219,17 +225,16 @@ export function createDokployClient(options: DokployClientOptions) {
   }
 
   async function writeFile(sandboxId: string, remotePath: string, bytes: Uint8Array): Promise<void> {
-    if (bytes.byteLength > DOKPLOY_MAX_FILE_BYTES) {
-      throw new Error(`Dokploy files are capped at ${DOKPLOY_MAX_FILE_BYTES} bytes; use uploadFile for larger data.`);
+    const content = Buffer.from(bytes).toString("base64");
+    if (content.length > MAX_ENCODED_CONTENT_BYTES) {
+      throw new Error(
+        `Dokploy rejects request bodies over about ${DOKPLOY_MAX_REQUEST_BYTES} bytes; ` +
+          `a write of ${content.length} base64 bytes is too large. Use uploadFile for larger data.`,
+      );
     }
     await limit(() =>
       request("POST", "sandbox.writeFile", {
-        body: {
-          sandboxId,
-          path: remotePath,
-          content: Buffer.from(bytes).toString("base64"),
-          encoding: "base64",
-        },
+        body: { sandboxId, path: remotePath, content, encoding: "base64" },
       }),
     );
   }
@@ -287,7 +292,7 @@ export function createDokployClient(options: DokployClientOptions) {
   }
 
   /**
-   * Streams a sandbox file to `sink` in order. Files of at most 8 MiB are one readFile;
+   * Streams a sandbox file to `sink` in order. Files of at most 4 MiB are one readFile;
    * larger ones are split in the sandbox, read part by part and checked against the sandbox's
    * own sha256. The sink has already seen the bytes when a mismatch is reported, so callers
    * write to a staging file and only keep it when this resolves.

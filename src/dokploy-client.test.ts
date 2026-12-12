@@ -97,7 +97,7 @@ let fake: FakeDokploy;
 
 function clientFor(overrides: { maxConcurrentTransfers?: number } = {}) {
   return createDokployClient({
-    config: { dokployUrl: "https://dokploy.test/", apiKey: KEY, workdir: path.join(tmp, "home") },
+    config: { dokployUrl: "https://dokploy.test/", apiKey: KEY, workdir: path.join(tmp, "home"), stagingDir: path.join(tmp, "staging") },
     fetch: fake.fetch as typeof fetch,
     ...overrides,
   });
@@ -151,7 +151,7 @@ describe("Dokploy client", () => {
 
   it("turns a non-2xx reply into a DokployApiError without the api key", async () => {
     const failing = createDokployClient({
-      config: { dokployUrl: "https://dokploy.test", apiKey: KEY, workdir: "/home/user" },
+      config: { dokployUrl: "https://dokploy.test", apiKey: KEY, workdir: "/home/user", stagingDir: "/var/tmp/staging" },
       fetch: (async () => json({ message: `invalid key ${KEY}` }, 401)) as typeof fetch,
     });
     const error = await failing
@@ -178,7 +178,7 @@ describe("Dokploy client", () => {
 
   it("keeps the api key out of network and malformed-reply errors", async () => {
     const unreachable = createDokployClient({
-      config: { dokployUrl: "https://dokploy.test", apiKey: KEY, workdir: "/home/user" },
+      config: { dokployUrl: "https://dokploy.test", apiKey: KEY, workdir: "/home/user", stagingDir: "/var/tmp/staging" },
       fetch: (async () => {
         throw new Error(`connect failed for ${KEY}`);
       }) as typeof fetch,
@@ -189,13 +189,13 @@ describe("Dokploy client", () => {
     expect(networkError.message).not.toContain(KEY);
 
     const garbled = createDokployClient({
-      config: { dokployUrl: "https://dokploy.test", apiKey: KEY, workdir: "/home/user" },
+      config: { dokployUrl: "https://dokploy.test", apiKey: KEY, workdir: "/home/user", stagingDir: "/var/tmp/staging" },
       fetch: (async () => new Response("<html>oops</html>", { status: 200 })) as typeof fetch,
     });
     await expect(garbled.getSandbox("sbx-1")).rejects.toBeInstanceOf(DokployApiError);
   });
 
-  it("writes a file larger than 8 MiB in parts and checks its sha256", async () => {
+  it("writes a file larger than 4 MiB in parts and checks its sha256", async () => {
     const client = clientFor();
     const bytes = patternBytes(17 * MIB);
     const target = path.join(tmp, "uploads", "big.bin");
@@ -206,7 +206,7 @@ describe("Dokploy client", () => {
       createHash("sha256").update(bytes).digest("hex"),
     );
     const writes = fake.callsTo("sandbox.writeFile");
-    expect(writes).toHaveLength(3);
+    expect(writes).toHaveLength(5);
     for (const write of writes) {
       expect(Buffer.from(String(write.body.content), "base64").byteLength).toBeLessThanOrEqual(TRANSFER_PART_BYTES);
     }
@@ -214,13 +214,52 @@ describe("Dokploy client", () => {
     expect(joins).toHaveLength(1);
     expect(String(joins[0]!.body.cmd)).toContain("cat ");
     expect(String(joins[0]!.body.cmd)).toContain(createHash("sha256").update(bytes).digest("hex"));
-    expect(await fs.readdir(path.join(tmp, "home", ".paperclip"))).toEqual([]);
+    expect(await fs.readdir(path.join(tmp, "staging"))).toEqual([]);
     expect((await fs.readdir(path.dirname(target))).sort()).toEqual(["big.bin"]);
+  });
+
+  it("writes a 20 MiB file in parts no larger than 4 MiB", async () => {
+    const client = clientFor();
+    const bytes = patternBytes(20 * MIB);
+    const target = path.join(tmp, "uploads", "twenty.bin");
+
+    await client.uploadFile("sbx-1", target, bufferSource(bytes));
+
+    expect((await fs.readFile(target)).equals(bytes)).toBe(true);
+    const writes = fake.callsTo("sandbox.writeFile");
+    expect(writes).toHaveLength(5);
+    for (const write of writes) {
+      const content = String(write.body.content);
+      expect(content.length).toBeLessThanOrEqual(9 * MIB);
+      expect(Buffer.from(content, "base64").byteLength).toBeLessThanOrEqual(4 * MIB);
+    }
+  });
+
+  it("refuses a single write whose encoded body exceeds the cap", async () => {
+    const client = clientFor();
+
+    await expect(client.writeFile("sbx-1", path.join(tmp, "huge.bin"), patternBytes(7 * MIB + 1024 * 1024))).rejects.toThrow(
+      /request bodies over/,
+    );
+
+    expect(fake.callsTo("sandbox.writeFile")).toHaveLength(0);
+  });
+
+  it("stages transfer parts in the configured stagingDir", async () => {
+    const client = clientFor();
+    const target = path.join(tmp, "uploads", "staged.bin");
+
+    await client.uploadFile("sbx-1", target, bufferSource(patternBytes(9 * MIB)));
+
+    const partPaths = fake.callsTo("sandbox.writeFile").map((call) => String(call.body.path));
+    expect(partPaths.length).toBeGreaterThan(1);
+    for (const partPath of partPaths) expect(path.dirname(partPath)).toBe(path.join(tmp, "staging"));
+    await expect(fs.stat(path.join(tmp, "home", ".paperclip"))).rejects.toThrow();
   });
 
   it("does not keep a multipart upload whose sha256 does not match", async () => {
     const client = clientFor();
-    const bytes = patternBytes(9 * MIB);
+    const bytes = patternBytes(5 * MIB);
     const target = path.join(tmp, "uploads", "bad.bin");
     const source = { ...bufferSource(bytes), sha256: "0".repeat(64) };
 
@@ -228,10 +267,10 @@ describe("Dokploy client", () => {
 
     await expect(fs.stat(target)).rejects.toThrow();
     expect(await fs.readdir(path.dirname(target))).toEqual([]);
-    expect(await fs.readdir(path.join(tmp, "home", ".paperclip"))).toEqual([]);
+    expect(await fs.readdir(path.join(tmp, "staging"))).toEqual([]);
   });
 
-  it("reads a file larger than 8 MiB in parts", async () => {
+  it("reads a file larger than 4 MiB in parts", async () => {
     const client = clientFor();
     const bytes = patternBytes(17 * MIB);
     const source = path.join(tmp, "remote", "big.bin");
@@ -245,9 +284,9 @@ describe("Dokploy client", () => {
 
     expect(total).toBe(bytes.byteLength);
     expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
-    expect(fake.readSizes).toHaveLength(3);
+    expect(fake.readSizes).toHaveLength(5);
     expect(Math.max(...fake.readSizes)).toBeLessThanOrEqual(TRANSFER_PART_BYTES);
-    expect(await fs.readdir(path.join(tmp, "home", ".paperclip"))).toEqual([]);
+    expect(await fs.readdir(path.join(tmp, "staging"))).toEqual([]);
   });
 
   it("reads a small file with a single readFile when the size hint allows it", async () => {
@@ -266,7 +305,7 @@ describe("Dokploy client", () => {
     let inFlight = 0;
     let peak = 0;
     const slow = createDokployClient({
-      config: { dokployUrl: "https://dokploy.test", apiKey: KEY, workdir: "/home/user" },
+      config: { dokployUrl: "https://dokploy.test", apiKey: KEY, workdir: "/home/user", stagingDir: "/var/tmp/staging" },
       fetch: (async () => {
         inFlight += 1;
         peak = Math.max(peak, inFlight);
