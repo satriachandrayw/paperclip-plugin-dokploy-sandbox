@@ -32,7 +32,7 @@ The environment's probe creates a sandbox, runs `node --version`, removes it, an
 
 | Field | Required | Default | Description |
 | --- | --- | --- | --- |
-| `dokployUrl` | yes | | Base URL of Dokploy. Must be `https://`; `http://` is accepted only for `localhost` / `127.0.0.1`. |
+| `dokployUrl` | yes | | Base URL of Dokploy. Must be `https://`; `http://` is accepted for `localhost`, private-network addresses (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`, single-label Docker names, `.internal`, `.local`, `.lan`, `.home.arpa`). With `http://` the API key travels unencrypted inside that network. |
 | `apiKey` | yes | | Dokploy API key. Stored as a secret. |
 | `serverId` | no | Dokploy server | Remote server to run sandboxes on. |
 | `image` | yes | | Docker image of the sandbox. |

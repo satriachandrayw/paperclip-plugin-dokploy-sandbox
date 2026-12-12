@@ -180,7 +180,10 @@ describe("Dokploy sandbox provider plugin", () => {
         driverKey: "dokploy",
         config: { dokployUrl: "http://dokploy.example.com", apiKey: "k", image: "node:24" },
       }),
-    ).resolves.toEqual({ ok: false, errors: ["dokployUrl must use HTTPS unless it points at localhost."] });
+    ).resolves.toEqual({
+      ok: false,
+      errors: ["dokployUrl must use HTTPS unless it points at localhost or a private network address."],
+    });
 
     await expect(
       plugin.definition.onEnvironmentValidateConfig?.({
@@ -188,6 +191,47 @@ describe("Dokploy sandbox provider plugin", () => {
         config: { dokployUrl: "http://localhost:3000", apiKey: "k", image: "node:24" },
       }),
     ).resolves.toMatchObject({ ok: true });
+  });
+
+  it.each([
+    "http://10.1.2.3:3000",
+    "http://172.23.0.1:13000",
+    "http://192.168.1.10",
+    "http://100.64.0.1:3000",
+    "http://169.254.1.1:3000",
+    "http://127.5.0.1:3000",
+    "http://[fd00::1]:3000",
+    "http://[fe80::1]:3000",
+    "http://dokploy:3000",
+    "http://dokploy.internal",
+    "http://dokploy.local",
+    "http://dokploy.lan",
+    "http://dokploy.home.arpa",
+  ])("accepts an http dokployUrl on a private network address", async (dokployUrl) => {
+    await expect(
+      plugin.definition.onEnvironmentValidateConfig?.({
+        driverKey: "dokploy",
+        config: { dokployUrl, apiKey: "k", image: "node:24" },
+      }),
+    ).resolves.toMatchObject({ ok: true });
+  });
+
+  it.each([
+    "http://172.32.0.1",
+    "http://8.8.8.8",
+    "http://11.0.0.1",
+    "http://10.0.0.1.example.com",
+    "http://dokploy.example.com",
+  ])("rejects an http dokployUrl on a public address", async (dokployUrl) => {
+    await expect(
+      plugin.definition.onEnvironmentValidateConfig?.({
+        driverKey: "dokploy",
+        config: { dokployUrl, apiKey: "k", image: "node:24" },
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      errors: ["dokployUrl must use HTTPS unless it points at localhost or a private network address."],
+    });
   });
 
   it("reports every missing or invalid field", async () => {
