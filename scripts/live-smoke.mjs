@@ -2,7 +2,10 @@
 // Live check against a real Dokploy. Run `npm run build` first, then:
 //   DOKPLOY_URL=https://dokploy.example.com DOKPLOY_API_KEY=... npm run smoke
 // Optional: DOKPLOY_SERVER_ID, SMOKE_IMAGE (default node:22-slim), SMOKE_WORKDIR, SMOKE_LONG=1.
+import { createHash, randomBytes } from "node:crypto";
 import plugin from "../dist/plugin.js";
+import { bufferSource, createDokployClient } from "../dist/dokploy-client.js";
+import { parseDokployDriverConfig } from "../dist/config.js";
 
 const url = process.env.DOKPLOY_URL;
 const secret = process.env.DOKPLOY_API_KEY;
@@ -92,6 +95,16 @@ try {
   await step("5 s timeout on sleep 30", async () => {
     const result = await run("sleep", ["30"], { timeoutMs: 5000 });
     expect(result.timedOut === true && result.exitCode === 124, `exit 124, got ${result.exitCode}`);
+  });
+  await step("20 MiB file round trip", async () => {
+    const client = createDokployClient({ config: parseDokployDriverConfig(config) });
+    const bytes = randomBytes(20 * 1024 * 1024);
+    const remotePath = `/var/tmp/smoke-${Date.now()}.bin`;
+    const sha = (data) => createHash("sha256").update(data).digest("hex");
+    await client.uploadFile(lease.providerLeaseId, remotePath, bufferSource(bytes));
+    const back = await client.readBytes(lease.providerLeaseId, remotePath);
+    await run("rm", ["-f", remotePath]);
+    expect(back.byteLength === bytes.byteLength && sha(back) === sha(bytes), "the 20 MiB file to read back with the same sha256");
   });
   if (process.env.SMOKE_LONG === "1") {
     await step("11 minute command", async () => {

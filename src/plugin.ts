@@ -406,9 +406,11 @@ const plugin = definePlugin({
       throw new Error("Cannot stop a Dokploy sandbox lease without a providerLeaseId.");
     }
     const { client } = clientFor(params.config);
-    // v0 keeps no workspace after a stop: the sandbox is killed and its record kept, nothing is backed up.
+    // v0 keeps no workspace after a stop, so a "stopped" receipt (files kept, lease resumable) would be false.
+    // Kill, then remove the sandbox so no empty record stays listed; only a successful remove returns a receipt.
     await client.killSandbox(params.providerLeaseId);
-    return { providerLeaseId: params.providerLeaseId, state: "stopped" };
+    await client.removeSandbox(params.providerLeaseId);
+    return { providerLeaseId: params.providerLeaseId, state: "destroyed" };
   },
 
   async onEnvironmentRealizeWorkspace(
