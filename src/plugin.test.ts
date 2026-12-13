@@ -449,6 +449,33 @@ describe("Dokploy sandbox provider plugin", () => {
     expect(fake.callsTo("sandbox.setTimeout")[0]!.body).toEqual({ sandboxId: "sbx-1", timeoutMs: 600_000 });
   });
 
+  it("retains the sandbox on release with stop_and_retain", async () => {
+    const receipt = await plugin.definition.onEnvironmentReleaseLease?.(
+      releaseParams({ resourceDisposition: "stop_and_retain" }),
+    );
+    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "stopped" });
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(0);
+    expect(fake.callsTo("sandbox.setTimeout")[0]!.body).toEqual({ sandboxId: "sbx-1", timeoutMs: 600_000 });
+  });
+
+  it("retains the sandbox on release with stop_and_retain and cancelActiveWork", async () => {
+    const receipt = await plugin.definition.onEnvironmentReleaseLease?.(
+      releaseParams({ resourceDisposition: "stop_and_retain", cancelActiveWork: true }),
+    );
+    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "stopped" });
+    expect(fake.callsTo("sandbox.exec")).toHaveLength(1);
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(0);
+  });
+
+  it("reports destroyed when a sandbox to retain is already gone", async () => {
+    fake.failures.set("sandbox.exec", 404);
+    const receipt = await plugin.definition.onEnvironmentReleaseLease?.(
+      releaseParams({ resourceDisposition: "stop_and_retain" }),
+    );
+    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "destroyed" });
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(0);
+  });
+
   it("removes the sandbox on release when reuseLease is off", async () => {
     const receipt = await plugin.definition.onEnvironmentReleaseLease?.(releaseParams());
     expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "destroyed" });
@@ -531,32 +558,27 @@ describe("Dokploy sandbox provider plugin", () => {
     await expect(plugin.definition.onEnvironmentDestroyLease?.(params)).rejects.toThrow(/sandbox\.remove/);
   });
 
-  it("stop removes the sandbox and returns a destroyed receipt", async () => {
-    const receipt = await plugin.definition.onEnvironmentStopLease?.({
+  const stopParams = () =>
+    ({
       driverKey: "dokploy",
       companyId: "company-1",
       environmentId: "env-1",
       providerLeaseId: "sbx-1",
-      config: config(),
-    } as never);
+      config: config({ inactivityTimeoutMs: 600_000 }),
+    }) as never;
 
-    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "destroyed" });
-    expect(fake.callsTo("sandbox.kill")).toHaveLength(1);
-    expect(fake.callsTo("sandbox.remove")).toHaveLength(1);
+  it("retains the sandbox on stop lease", async () => {
+    const receipt = await plugin.definition.onEnvironmentStopLease?.(stopParams());
+    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "stopped" });
+    expect(fake.callsTo("sandbox.kill")).toHaveLength(0);
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(0);
+    expect(fake.callsTo("sandbox.setTimeout")[0]!.body).toEqual({ sandboxId: "sbx-1", timeoutMs: 600_000 });
   });
 
-  it("stop throws and returns no receipt when remove fails", async () => {
-    fake.failures.set("sandbox.remove", 502);
-    await expect(
-      plugin.definition.onEnvironmentStopLease?.({
-        driverKey: "dokploy",
-        companyId: "company-1",
-        environmentId: "env-1",
-        providerLeaseId: "sbx-1",
-        config: config(),
-      } as never),
-    ).rejects.toThrow(/sandbox\.remove/);
-    expect(fake.callsTo("sandbox.kill")).toHaveLength(1);
+  it("stop lease throws and returns no receipt when the retain fails", async () => {
+    fake.failures.set("sandbox.setTimeout", 502);
+    await expect(plugin.definition.onEnvironmentStopLease?.(stopParams())).rejects.toThrow(/sandbox\.setTimeout/);
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(0);
   });
 
   it("probe creates a sandbox, reports the node version and removes the sandbox", async () => {
