@@ -619,26 +619,32 @@ describe("Dokploy sandbox provider plugin", () => {
     expect(result?.stderr.trim()).toBe(tmp);
   });
 
-  it("execute forwards new output while polling", async () => {
+  it("never logs command output", async () => {
+    const logger = noopLogger();
+    await plugin.definition.setup?.({ logger } as never);
+
+    const result = await execute({
+      command: "sh",
+      args: ["-c", "echo SECRET-MARKER-123; echo SECRET-MARKER-123 >&2"],
+    });
+
+    expect(result).toMatchObject({ exitCode: 0, stdout: "SECRET-MARKER-123\n", stderr: "SECRET-MARKER-123\n" });
+    const logged = [logger.info, logger.warn, logger.error, logger.debug].flatMap((fn) => fn.mock.calls.flat());
+    expect(logged.some((arg) => JSON.stringify(arg).includes("SECRET-MARKER-123"))).toBe(false);
+  });
+
+  it("logs one summary line per command at debug level", async () => {
     const logger = noopLogger();
     await plugin.definition.setup?.({ logger } as never);
     logger.info.mockClear();
 
-    const result = await execute({
-      command: "sh",
-      args: ["-c", "echo first; echo err-line >&2; sleep 1; echo second"],
-    });
+    await execute({ command: "sh", args: ["-c", "echo hello; echo oops >&2; exit 3"] });
 
-    expect(result).toMatchObject({ exitCode: 0, stdout: "first\nsecond\n", stderr: "err-line\n" });
-    expect(logger.info.mock.calls.map((call) => call[0])).toEqual([
-      "[dokploy exec stdout] first",
-      "[dokploy exec stdout] second",
+    expect(logger.debug.mock.calls.map((call) => call[0])).toEqual([
+      "[dokploy exec] sh exit=3 stdout=6 bytes stderr=5 bytes",
     ]);
-    expect(logger.warn.mock.calls.map((call) => call[0])).toEqual(["[dokploy exec stderr] err-line"]);
-    const polls = fake.execCommands.filter((cmd) => cmd.includes("kill -0"));
-    expect(polls.length).toBeGreaterThan(2);
-    // later polls ask only for bytes after what was already forwarded
-    expect(polls.some((cmd) => /tail -c \+7 /.test(cmd))).toBe(true);
+    expect(logger.info).not.toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalled();
   });
 
   it("execute runs a command longer than the Dokploy exec limit by polling", async () => {

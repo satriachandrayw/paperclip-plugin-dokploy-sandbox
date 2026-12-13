@@ -70,6 +70,10 @@ The plugin never logs the API key or puts it in an error message, a command line
 - Output is returned to Paperclip as UTF-8 text; bytes that are not valid UTF-8 are replaced.
 - Resuming a lease works only while the sandbox is still `running`. Anything else is reported as a lost lease.
 
+## Logging
+
+The plugin logs command exit codes and byte counts only.
+
 ## Development
 
 ```bash
