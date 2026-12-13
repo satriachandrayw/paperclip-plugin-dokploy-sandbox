@@ -31,6 +31,13 @@ function readInteger(value: unknown, fallback: number): number {
   return Math.trunc(readNumber(value, fallback));
 }
 
+function readPidsLimit(value: unknown): number | null {
+  if (value === undefined || value === null || (typeof value === "string" && value.trim() === "")) {
+    return null;
+  }
+  return Number(value);
+}
+
 function parseIpv4(hostname: string): number[] | null {
   const parts = hostname.split(".");
   if (parts.length !== 4) return null;
@@ -92,6 +99,7 @@ export function parseDokployDriverConfig(raw: Record<string, unknown>): DokployD
     maxLifetimeMs: readInteger(raw.maxLifetimeMs, DEFAULT_MAX_LIFETIME_MS),
     networkMode: readTrimmedString(raw.networkMode) ?? DEFAULT_NETWORK_MODE,
     runtime: readTrimmedString(raw.runtime),
+    pidsLimit: readPidsLimit(raw.pidsLimit),
     workdir: readTrimmedString(raw.workdir) ?? DEFAULT_WORKDIR,
     stagingDir: readTrimmedString(raw.stagingDir) ?? DEFAULT_STAGING_DIR,
     timeoutMs: readInteger(raw.timeoutMs, DEFAULT_TIMEOUT_MS),
@@ -147,6 +155,10 @@ export function validateDokployDriverConfig(config: DokployDriverConfig): string
 
   if (config.runtime !== null && !/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(config.runtime)) {
     errors.push("runtime must be a Docker runtime name such as runsc.");
+  }
+
+  if (config.pidsLimit !== null && (!Number.isInteger(config.pidsLimit) || config.pidsLimit < 16 || config.pidsLimit > 65536)) {
+    errors.push("pidsLimit must be an integer between 16 and 65536.");
   }
 
   if (!config.workdir.startsWith("/")) {

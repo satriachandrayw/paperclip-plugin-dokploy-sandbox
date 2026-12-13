@@ -9,6 +9,7 @@ export interface DokployDriverConfig {
   maxLifetimeMs: number;
   networkMode: string;
   runtime: string | null;
+  pidsLimit: number | null;
   workdir: string;
   stagingDir: string;
   timeoutMs: number;
