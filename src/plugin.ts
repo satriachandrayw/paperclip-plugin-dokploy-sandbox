@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { StringDecoder } from "node:string_decoder";
 import { definePlugin } from "@paperclipai/plugin-sdk";
 import type {
   PluginLogger,
@@ -28,9 +27,6 @@ import { parseDokployDriverConfig, validateDokployDriverConfig } from "./config.
 import type { DokployDriverConfig } from "./types.js";
 
 const SANDBOX_EXEC_CHANNEL_ENV = "PAPERCLIP_SANDBOX_EXEC_CHANNEL";
-const SANDBOX_EXEC_CHANNEL_BRIDGE = "bridge";
-const DOKPLOY_EXEC_STDOUT_PREFIX = "[dokploy exec stdout]";
-const DOKPLOY_EXEC_STDERR_PREFIX = "[dokploy exec stderr]";
 const MAX_SANDBOX_NAME_LENGTH = 63;
 const TIMED_OUT_EXIT_CODE = 124;
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -99,19 +95,11 @@ function sanitizeExecuteEnv(env: Record<string, string> | undefined) {
   return nextEnv;
 }
 
-function logDokployExecChunk(logger: PluginLogger | null, stream: "stdout" | "stderr", chunk: string) {
-  if (!logger || chunk.length === 0) return;
-  const lines = chunk
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .filter((line) => line.trim().length > 0);
-  for (const line of lines) {
-    if (stream === "stderr") {
-      logger.warn(`${DOKPLOY_EXEC_STDERR_PREFIX} ${line}`);
-    } else {
-      logger.info(`${DOKPLOY_EXEC_STDOUT_PREFIX} ${line}`);
-    }
-  }
+// Logs only the command name, exit code and byte counts; never output, arguments or env.
+function logDokployExecSummary(command: string, exitCode: number, stdout: string, stderr: string) {
+  pluginLogger?.debug(
+    `[dokploy exec] ${path.posix.basename(command)} exit=${exitCode} stdout=${Buffer.byteLength(stdout)} bytes stderr=${Buffer.byteLength(stderr)} bytes`,
+  );
 }
 
 function fileSyncContextFor(
@@ -482,25 +470,15 @@ const plugin = definePlugin({
     const stdinPath = typeof params.stdin === "string" ? path.posix.join(stagingDir, `stdin-${token}`) : null;
     const timeoutMs = params.timeoutMs ?? config.timeoutMs;
     const pollIntervalMs = Math.max(1, config.pollIntervalMs);
-    // Bridge-channel commands carry machine-consumed output, so they are never forwarded to the log.
-    const isBridgeChannel = params.env?.[SANDBOX_EXEC_CHANNEL_ENV] === SANDBOX_EXEC_CHANNEL_BRIDGE;
-    const logger = isBridgeChannel ? null : pluginLogger;
-    const decoders = { stdout: new StringDecoder("utf8"), stderr: new StringDecoder("utf8") };
     const offsets = { stdout: 0, stderr: 0 };
 
     const poll = async (): Promise<PollState> => {
       const result = await client.exec(sandboxId, {
-        cmd: buildPollCommand({ files, offsets, withData: logger !== null }),
+        cmd: buildPollCommand({ files, offsets, withData: false }),
         timeoutMs: POLL_EXEC_TIMEOUT_MS,
       });
       if (result.exitCode !== 0) throw new Error(`Dokploy poll command failed (exit ${result.exitCode}).`);
       const state = parsePollOutput(result.stdout);
-      for (const stream of ["stdout", "stderr"] as const) {
-        const chunk = state.data[stream];
-        if (!chunk || chunk.byteLength === 0) continue;
-        offsets[stream] += chunk.byteLength;
-        logDokployExecChunk(logger, stream, decoders[stream].write(chunk));
-      }
       return state;
     };
 
@@ -583,21 +561,13 @@ const plugin = definePlugin({
       };
       const [stdout, stderr] = await Promise.all([readStream("stdout"), readStream("stderr")]);
       if (crashed) {
-        return {
-          exitCode: 1,
-          timedOut: false,
-          signal: null,
-          stdout,
-          stderr: `${stderr}The command stopped without reporting an exit code (is setsid installed in the image?).\n`,
-        };
+        const crashedStderr = `${stderr}The command stopped without reporting an exit code (is setsid installed in the image?).\n`;
+        logDokployExecSummary(params.command, 1, stdout, crashedStderr);
+        return { exitCode: 1, timedOut: false, signal: null, stdout, stderr: crashedStderr };
       }
-      return {
-        exitCode: timedOut ? TIMED_OUT_EXIT_CODE : (state.rc ?? 1),
-        timedOut,
-        signal: null,
-        stdout,
-        stderr,
-      };
+      const exitCode = timedOut ? TIMED_OUT_EXIT_CODE : (state.rc ?? 1);
+      logDokployExecSummary(params.command, exitCode, stdout, stderr);
+      return { exitCode, timedOut, signal: null, stdout, stderr };
     } catch (error) {
       if (error instanceof DokployApiError && isLostLeaseError(error)) {
         return lostLeaseExecuteResult(error);
