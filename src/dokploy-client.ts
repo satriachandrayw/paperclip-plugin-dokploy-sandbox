@@ -97,11 +97,22 @@ export async function runPool(count: number, concurrency: number, work: (index: 
   await Promise.all(workers);
 }
 
+/** One finished Dokploy HTTP call. Carries no URL, id, path, argument or content. */
+export interface DokployCallEvent {
+  procedure: string;
+  ms: number;
+  requestBytes: number;
+  responseBytes: number;
+  ok: boolean;
+}
+
 export interface DokployClientOptions {
   config: Pick<DokployDriverConfig, "dokployUrl" | "apiKey" | "workdir" | "stagingDir">;
   fetch?: typeof fetch;
   requestTimeoutMs?: number;
   maxConcurrentTransfers?: number;
+  /** Called once after every Dokploy HTTP call, successful or not. */
+  onCall?: (event: DokployCallEvent) => void;
 }
 
 export function createDokployClient(options: DokployClientOptions) {
@@ -153,20 +164,32 @@ export function createDokployClient(options: DokployClientOptions) {
     if (input.query) url += `?${new URLSearchParams(input.query).toString()}`;
     const headers: Record<string, string> = { "x-api-key": apiKey, accept: "application/json" };
     if (method === "POST") headers["content-type"] = "application/json";
+    const requestBody = method === "POST" ? JSON.stringify(input.body ?? {}) : undefined;
+    const requestBytes = requestBody === undefined ? 0 : Buffer.byteLength(requestBody);
+    const startedAt = Date.now();
+    const report = (responseBytes: number, ok: boolean) => {
+      try {
+        options.onCall?.({ procedure, ms: Date.now() - startedAt, requestBytes, responseBytes, ok });
+      } catch {
+        // a broken observer must not fail the call
+      }
+    };
     let response: Response;
     let text: string;
     try {
       response = await fetchImpl(url, {
         method,
         headers,
-        body: method === "POST" ? JSON.stringify(input.body ?? {}) : undefined,
+        body: requestBody,
         signal: AbortSignal.timeout(input.timeoutMs ?? requestTimeoutMs),
       });
       text = await response.text();
     } catch (error) {
+      report(0, false);
       const message = error instanceof Error ? error.message : String(error);
       throw apiError(procedure, 0, `request failed (${message})`);
     }
+    report(Buffer.byteLength(text), response.ok);
     if (!response.ok) throw apiError(procedure, response.status, errorDetail(text));
     return text;
   }

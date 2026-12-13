@@ -37,7 +37,16 @@ function isLostLeaseError(error: unknown): boolean {
 
 function clientFor(rawConfig: Record<string, unknown>) {
   const config = parseDokployDriverConfig(rawConfig);
-  return { config, client: createDokployClient({ config }) };
+  return {
+    config,
+    client: createDokployClient({
+      config,
+      onCall: (call) =>
+        pluginLogger?.debug(
+          `[dokploy call] ${call.procedure} ${call.ms}ms req=${call.requestBytes}B res=${call.responseBytes}B ok=${call.ok}`,
+        ),
+    }),
+  };
 }
 
 function stagingDirFor(config: DokployDriverConfig): string {
@@ -95,10 +104,10 @@ function sanitizeExecuteEnv(env: Record<string, string> | undefined) {
   return nextEnv;
 }
 
-// Logs only the command name, exit code and byte counts; never output, arguments or env.
-function logDokployExecSummary(command: string, exitCode: number, stdout: string, stderr: string) {
+// Logs only the command name, exit code, byte counts and duration; never output, arguments or env.
+function logDokployExecSummary(command: string, exitCode: number, stdout: string, stderr: string, ms: number) {
   pluginLogger?.debug(
-    `[dokploy exec] ${path.posix.basename(command)} exit=${exitCode} stdout=${Buffer.byteLength(stdout)} bytes stderr=${Buffer.byteLength(stderr)} bytes`,
+    `[dokploy exec] ${path.posix.basename(command)} exit=${exitCode} stdout=${Buffer.byteLength(stdout)} bytes stderr=${Buffer.byteLength(stderr)} bytes ms=${ms}`,
   );
 }
 
@@ -617,7 +626,7 @@ const plugin = definePlugin({
           cleanedInline = true;
           const stdout = fast.data.stdout.toString("utf8");
           const stderr = fast.data.stderr.toString("utf8");
-          logDokployExecSummary(params.command, fast.rc, stdout, stderr);
+          logDokployExecSummary(params.command, fast.rc, stdout, stderr, Date.now() - startedAt);
           return { exitCode: fast.rc, timedOut: false, signal: null, stdout, stderr };
         }
         throw new Error("Failed to start the command in the Dokploy sandbox: malformed launch output.");
@@ -677,11 +686,11 @@ const plugin = definePlugin({
       const [stdout, stderr] = await Promise.all([readStream("stdout"), readStream("stderr")]);
       if (crashed) {
         const crashedStderr = `${stderr}The command stopped without reporting an exit code (is setsid installed in the image?).\n`;
-        logDokployExecSummary(params.command, 1, stdout, crashedStderr);
+        logDokployExecSummary(params.command, 1, stdout, crashedStderr, Date.now() - startedAt);
         return { exitCode: 1, timedOut: false, signal: null, stdout, stderr: crashedStderr };
       }
       const exitCode = timedOut ? TIMED_OUT_EXIT_CODE : (state.rc ?? 1);
-      logDokployExecSummary(params.command, exitCode, stdout, stderr);
+      logDokployExecSummary(params.command, exitCode, stdout, stderr, Date.now() - startedAt);
       return { exitCode, timedOut, signal: null, stdout, stderr };
     } catch (error) {
       if (error instanceof DokployApiError && isLostLeaseError(error)) {

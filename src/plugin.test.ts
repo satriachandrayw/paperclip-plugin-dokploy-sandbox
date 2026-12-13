@@ -765,6 +765,29 @@ describe("Dokploy sandbox provider plugin", () => {
     expect(logged.some((arg) => JSON.stringify(arg).includes("SECRET-MARKER-123"))).toBe(false);
   });
 
+  it("never puts paths, ids or content into call events", async () => {
+    const logger = noopLogger();
+    await plugin.definition.setup?.({ logger } as never);
+
+    const marker = "SECRET-MARKER-456";
+    await execute({
+      command: "sh",
+      args: ["-c", `echo ${marker} > ${tmp}/${marker}.txt; cat ${tmp}/${marker}.txt`],
+      env: { [marker]: marker },
+      stdin: `${marker}\n`.repeat(2),
+      cwd: tmp,
+    });
+
+    const lines = logger.debug.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("[dokploy call]"));
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) {
+      expect(line).toMatch(/^\[dokploy call\] sandbox\.\w+ \d+ms req=\d+B res=\d+B ok=(true|false)$/);
+    }
+    const logged = [logger.info, logger.warn, logger.error, logger.debug].flatMap((fn) => fn.mock.calls.flat());
+    expect(logged.some((arg) => JSON.stringify(arg).includes(marker))).toBe(false);
+    expect(logged.some((arg) => JSON.stringify(arg).includes("sbx-1"))).toBe(false);
+  });
+
   it("logs one summary line per command at debug level", async () => {
     const logger = noopLogger();
     await plugin.definition.setup?.({ logger } as never);
@@ -772,9 +795,9 @@ describe("Dokploy sandbox provider plugin", () => {
 
     await execute({ command: "sh", args: ["-c", "echo hello; echo oops >&2; exit 3"] });
 
-    expect(logger.debug.mock.calls.map((call) => call[0])).toEqual([
-      "[dokploy exec] sh exit=3 stdout=6 bytes stderr=5 bytes",
-    ]);
+    const lines = logger.debug.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("[dokploy exec]"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^\[dokploy exec\] sh exit=3 stdout=6 bytes stderr=5 bytes ms=\d+$/);
     expect(logger.info).not.toHaveBeenCalled();
     expect(logger.warn).not.toHaveBeenCalled();
   });
