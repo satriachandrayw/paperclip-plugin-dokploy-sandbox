@@ -356,11 +356,11 @@ describe("Dokploy sandbox provider plugin", () => {
   it("rejects a pidsLimit outside 16..65536", async () => {
     for (const pidsLimit of [15, 65537, 20.5, "abc"]) {
       await expect(
-        plugin.definition.onEnvironmentValidateConfig?.({ driverKey: "dokploy", config: config({ pidsLimit }) }),
+        plugin.definition.onEnvironmentValidateConfig?.({ driverKey: "dokploy", config: config({ pidsLimit, pollIntervalMs: 2000 }) }),
       ).resolves.toEqual({ ok: false, errors: ["pidsLimit must be an integer between 16 and 65536."] });
     }
     await expect(
-      plugin.definition.onEnvironmentValidateConfig?.({ driverKey: "dokploy", config: config({ pidsLimit: 16 }) }),
+      plugin.definition.onEnvironmentValidateConfig?.({ driverKey: "dokploy", config: config({ pidsLimit: 16, pollIntervalMs: 2000 }) }),
     ).resolves.toMatchObject({ ok: true });
   });
 
