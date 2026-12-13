@@ -173,6 +173,28 @@ async function ensureStagingDir(client: DokployClient, sandboxId: string, stagin
 }
 
 const POLL_EXEC_TIMEOUT_MS = 60_000;
+
+/**
+ * Ends the lease's running work but keeps the sandbox and its files. Dokploy cannot stop a
+ * sandbox, so it stays running idle and its timeout reaps it. A lost lease (404) is destroyed;
+ * other errors throw so no receipt claims the work stopped when it might not have.
+ */
+async function retainSandbox(
+  client: DokployClient,
+  config: DokployDriverConfig,
+  sandboxId: string,
+): Promise<PluginEnvironmentTerminationReceipt> {
+  try {
+    // Stop leftover detached launches so the next run starts clean.
+    await client.exec(sandboxId, { cmd: killStagedProcessesCommand(stagingDirFor(config)), timeoutMs: POLL_EXEC_TIMEOUT_MS });
+    await client.setTimeout(sandboxId, config.inactivityTimeoutMs);
+  } catch (error) {
+    if (isLostLeaseError(error)) return { providerLeaseId: sandboxId, state: "destroyed" };
+    throw error;
+  }
+  lastTimeoutRefresh.delete(sandboxId);
+  return { providerLeaseId: sandboxId, state: "stopped" };
+}
 const POLL_MAX_BYTES_PER_STREAM = 256 * 1024;
 const MAX_CONSECUTIVE_POLL_FAILURES = 5;
 /** How long the launch call waits for a short command to finish before it hands over to polling. */
@@ -462,23 +484,8 @@ const plugin = definePlugin({
     if (!params.providerLeaseId) return;
     const { config, client } = clientFor(params.config);
     const { resourceDisposition, cancelActiveWork } = params as { resourceDisposition?: unknown; cancelActiveWork?: unknown };
-    if (resourceDisposition !== "stop_and_retain" && config.reuseLease === true && !cancelActiveWork) {
-      const sandboxId = params.providerLeaseId;
-      try {
-        // Best effort: stop leftover detached launches so the next run starts clean.
-        await client
-          .exec(sandboxId, { cmd: killStagedProcessesCommand(stagingDirFor(config)), timeoutMs: POLL_EXEC_TIMEOUT_MS })
-          .catch((error: unknown) => {
-            if (isLostLeaseError(error)) throw error;
-          });
-        // Dokploy cannot stop a sandbox: leave it idle and let its timeout reap it.
-        await client.setTimeout(sandboxId, config.inactivityTimeoutMs);
-      } catch (error) {
-        if (isLostLeaseError(error)) return { providerLeaseId: sandboxId, state: "destroyed" };
-        throw error;
-      }
-      lastTimeoutRefresh.delete(sandboxId);
-      return { providerLeaseId: sandboxId, state: "stopped" };
+    if (resourceDisposition === "stop_and_retain" || (config.reuseLease === true && !cancelActiveWork)) {
+      return retainSandbox(client, config, params.providerLeaseId);
     }
     // A failed remove throws: no receipt may claim a sandbox is gone when it might not be.
     // A 404 is proof it is gone, so it counts as destroyed.
@@ -501,12 +508,10 @@ const plugin = definePlugin({
     if (!params.providerLeaseId) {
       throw new Error("Cannot stop a Dokploy sandbox lease without a providerLeaseId.");
     }
-    const { client } = clientFor(params.config);
-    // v0 keeps no workspace after a stop, so a "stopped" receipt (files kept, lease resumable) would be false.
-    // Kill, then remove the sandbox so no empty record stays listed; only a successful remove returns a receipt.
-    await client.killSandbox(params.providerLeaseId);
-    await client.removeSandbox(params.providerLeaseId);
-    return { providerLeaseId: params.providerLeaseId, state: "destroyed" };
+    const { config, client } = clientFor(params.config);
+    // Dokploy has no sandbox stop/start, so "stop" keeps the sandbox: kill the lease's detached
+    // work, leave the container idle, and let its timeout reap it. Paperclip can resume it later.
+    return retainSandbox(client, config, params.providerLeaseId);
   },
 
   async onEnvironmentRealizeWorkspace(
