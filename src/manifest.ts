@@ -78,6 +78,13 @@ const manifest: PaperclipPluginManifestV1 = {
             type: "string",
             description: "Docker runtime for the sandbox, for example runsc for gVisor. Defaults to runc.",
           },
+          pidsLimit: {
+            type: "integer",
+            minimum: 16,
+            maximum: 65536,
+            description:
+              "Maximum number of processes in one sandbox (Dokploy pidsLimit). Leave empty for Dokploy's default.",
+          },
           workdir: {
             type: "string",
             default: "/home/user",

@@ -42,6 +42,7 @@ The environment's probe creates a sandbox, runs `node --version`, removes it, an
 | `maxLifetimeMs` | no | `86400000` (24 h) | Hard lifetime limit. Dokploy caps it at 24 hours. |
 | `networkMode` | no | `internet` | `internet` or `isolated` (no network at all). |
 | `runtime` | no | Docker default (`runc`) | Docker runtime, for example `runsc` for gVisor. |
+| `pidsLimit` | no | Dokploy default | Maximum number of processes in one sandbox, an integer from 16 to 65536. |
 | `workdir` | no | `/home/user` | Working directory of the sandbox. |
 | `stagingDir` | no | `/var/tmp/paperclip-dokploy-sandbox` | Directory for the plugin's staging files. Must be an absolute path outside `workdir`. |
 | `timeoutMs` | no | `1800000` (30 min) | Default per-command timeout. Not limited by Dokploy; may be anything up to `maxLifetimeMs`. |

@@ -298,6 +298,7 @@ const plugin = definePlugin({
         maxLifetimeMs: config.maxLifetimeMs,
         networkMode: config.networkMode,
         runtime: config.runtime,
+        pidsLimit: config.pidsLimit ?? undefined,
         workdir: config.workdir,
         serverId: config.serverId,
       });
@@ -356,6 +357,7 @@ const plugin = definePlugin({
       maxLifetimeMs: config.maxLifetimeMs,
       networkMode: config.networkMode,
       runtime: config.runtime,
+      pidsLimit: config.pidsLimit ?? undefined,
       workdir: config.workdir,
       serverId: config.serverId,
     });

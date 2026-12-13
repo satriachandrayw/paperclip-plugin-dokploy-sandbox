@@ -175,6 +175,7 @@ describe("Dokploy sandbox provider plugin", () => {
         maxLifetimeMs: 86_400_000,
         networkMode: "internet",
         runtime: null,
+        pidsLimit: null,
         workdir: "/home/user",
         stagingDir: "/var/tmp/paperclip-dokploy-sandbox",
         timeoutMs: 1_800_000,
@@ -326,6 +327,41 @@ describe("Dokploy sandbox provider plugin", () => {
     expect(result?.metadata).toMatchObject({ remoteCwd: "/workspace/project" });
     expect(fake.callsTo("sandbox.create")[0]!.body).not.toHaveProperty("serverId");
     expect(fake.callsTo("sandbox.create")[0]!.body).not.toHaveProperty("runtime");
+  });
+
+  it("passes pidsLimit to sandbox.create when configured", async () => {
+    await plugin.definition.onEnvironmentAcquireLease?.({
+      driverKey: "dokploy",
+      companyId: "company-1",
+      environmentId: "env-1",
+      runId: "run-1",
+      config: config({ pidsLimit: 256 }),
+    } as never);
+
+    expect(fake.callsTo("sandbox.create")[0]!.body).toMatchObject({ pidsLimit: 256 });
+  });
+
+  it("omits pidsLimit when not configured", async () => {
+    await plugin.definition.onEnvironmentAcquireLease?.({
+      driverKey: "dokploy",
+      companyId: "company-1",
+      environmentId: "env-1",
+      runId: "run-1",
+      config: config(),
+    } as never);
+
+    expect(fake.callsTo("sandbox.create")[0]!.body).not.toHaveProperty("pidsLimit");
+  });
+
+  it("rejects a pidsLimit outside 16..65536", async () => {
+    for (const pidsLimit of [15, 65537, 20.5, "abc"]) {
+      await expect(
+        plugin.definition.onEnvironmentValidateConfig?.({ driverKey: "dokploy", config: config({ pidsLimit, pollIntervalMs: 2000 }) }),
+      ).resolves.toEqual({ ok: false, errors: ["pidsLimit must be an integer between 16 and 65536."] });
+    }
+    await expect(
+      plugin.definition.onEnvironmentValidateConfig?.({ driverKey: "dokploy", config: config({ pidsLimit: 16, pollIntervalMs: 2000 }) }),
+    ).resolves.toMatchObject({ ok: true });
   });
 
   it("resumes a running sandbox and reports anything else as a lost lease", async () => {
