@@ -78,7 +78,7 @@ The plugin never logs the API key or puts it in an error message, a command line
 
 ## Logging
 
-The plugin logs command exit codes and byte counts only.
+The plugin logs command exit codes, byte counts and durations only. At debug level each Dokploy API call also gets one `[dokploy call] <procedure> <ms>ms req=<n>B res=<n>B ok=<bool>` line, so slow steps can be split by call type.
 
 ## Development
 

@@ -6,6 +6,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   DokployApiError,
+  type DokployCallEvent,
   MAX_CONCURRENT_TRANSFERS,
   MAX_DOKPLOY_EXEC_TIMEOUT_MS,
   TRANSFER_PART_BYTES,
@@ -117,6 +118,36 @@ describe("Dokploy client", () => {
 
   afterEach(async () => {
     await fs.rm(tmp, { recursive: true, force: true });
+  });
+
+  it("reports every Dokploy call to onCall with procedure, duration and sizes", async () => {
+    const events: DokployCallEvent[] = [];
+    const client = createDokployClient({
+      config: { dokployUrl: "https://dokploy.test/", apiKey: KEY, workdir: path.join(tmp, "home"), stagingDir: path.join(tmp, "staging") },
+      fetch: fake.fetch as typeof fetch,
+      onCall: (event) => events.push(event),
+    });
+    const file = path.join(tmp, "f.txt");
+
+    await client.writeFile("sbx-1", file, Buffer.from("hello"));
+    await client.readFile("sbx-1", file);
+    await client.setTimeout("sbx-1", 1000);
+    await client.readFile("sbx-1", path.join(tmp, "missing.txt")).catch(() => undefined);
+
+    expect(events.map((event) => [event.procedure, event.ok])).toEqual([
+      ["sandbox.writeFile", true],
+      ["sandbox.readFile", true],
+      ["sandbox.setTimeout", true],
+      ["sandbox.readFile", false],
+    ]);
+    for (const event of events) {
+      expect(Object.keys(event).sort()).toEqual(["ms", "ok", "procedure", "requestBytes", "responseBytes"]);
+      expect(event.ms).toBeGreaterThanOrEqual(0);
+      expect(event.responseBytes).toBeGreaterThan(0);
+    }
+    expect(events[0]!.requestBytes).toBeGreaterThan(0); // POST body
+    expect(events[1]!.requestBytes).toBe(0); // GET has no body
+    expect(events[1]!.responseBytes).toBe(JSON.stringify({ content: Buffer.from("hello").toString("base64") }).length);
   });
 
   it("sends the api key header on every call", async () => {
