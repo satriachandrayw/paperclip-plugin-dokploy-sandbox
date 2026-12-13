@@ -47,6 +47,11 @@ The environment's probe creates a sandbox, runs `node --version`, removes it, an
 | `stagingDir` | no | `/var/tmp/paperclip-dokploy-sandbox` | Directory for the plugin's staging files. Must be an absolute path outside `workdir`. |
 | `timeoutMs` | no | `1800000` (30 min) | Default per-command timeout. Not limited by Dokploy; may be anything up to `maxLifetimeMs`. |
 | `pollIntervalMs` | no | `2000` | How often a running command is polled for new output and its exit code (500 to 60000). |
+| `reuseLease` | no | `false` | Keep the sandbox after a run so the next run of the same issue can reuse it; it is removed after `inactivityTimeoutMs` idle. See Reusable leases. |
+
+## Reusable leases
+
+With `reuseLease: true` the plugin declares reusable leases to Paperclip. When a run ends, the sandbox is kept instead of removed, so the next run of the same issue resumes it and skips creating a sandbox and restoring state. On release the plugin kills leftover detached commands, sets the Dokploy inactivity timeout to `inactivityTimeoutMs` and reports the lease as `stopped`; on resume it checks the sandbox is still `running` and refreshes the timeout. Dokploy cannot stop a sandbox, so a kept sandbox keeps running idle and Dokploy removes it after `inactivityTimeoutMs` without activity. Until then it stays listed in Dokploy and holds its CPU and memory limits. Release still removes the sandbox when `reuseLease` is off, when the run is cancelled, or when Paperclip stops the lease with `stop_and_retain`; destroy always removes it.
 
 ## Dokploy limits and how the plugin works around them
 

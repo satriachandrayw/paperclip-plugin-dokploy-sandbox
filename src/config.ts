@@ -1,5 +1,8 @@
 import type { DokployDriverConfig } from "./types.js";
 
+/** reuseLease is null when the raw value was not a boolean; validation reports it. */
+export type ParsedDokployConfig = DokployDriverConfig & { reuseLease: boolean | null };
+
 const DEFAULT_CPU = 2;
 const DEFAULT_MEMORY_MB = 4096;
 const DEFAULT_INACTIVITY_TIMEOUT_MS = 1_800_000;
@@ -29,6 +32,11 @@ function readNumber(value: unknown, fallback: number): number {
 
 function readInteger(value: unknown, fallback: number): number {
   return Math.trunc(readNumber(value, fallback));
+}
+
+function readReuseLease(value: unknown): boolean | null {
+  if (value === undefined || value === null) return false;
+  return typeof value === "boolean" ? value : null;
 }
 
 function readPidsLimit(value: unknown): number | null {
@@ -87,7 +95,7 @@ function isPrivateHost(url: URL): boolean {
   return PRIVATE_HOST_SUFFIXES.some((suffix) => hostname.endsWith(suffix));
 }
 
-export function parseDokployDriverConfig(raw: Record<string, unknown>): DokployDriverConfig {
+export function parseDokployDriverConfig(raw: Record<string, unknown>): ParsedDokployConfig {
   return {
     dokployUrl: readTrimmedString(raw.dokployUrl) ?? "",
     apiKey: readTrimmedString(raw.apiKey) ?? "",
@@ -104,10 +112,11 @@ export function parseDokployDriverConfig(raw: Record<string, unknown>): DokployD
     stagingDir: readTrimmedString(raw.stagingDir) ?? DEFAULT_STAGING_DIR,
     timeoutMs: readInteger(raw.timeoutMs, DEFAULT_TIMEOUT_MS),
     pollIntervalMs: readInteger(raw.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS),
+    reuseLease: readReuseLease(raw.reuseLease),
   };
 }
 
-export function validateDokployDriverConfig(config: DokployDriverConfig): string[] {
+export function validateDokployDriverConfig(config: ParsedDokployConfig): string[] {
   const errors: string[] = [];
 
   if (!config.dokployUrl) {
@@ -178,6 +187,10 @@ export function validateDokployDriverConfig(config: DokployDriverConfig): string
 
   if (config.pollIntervalMs < MIN_POLL_INTERVAL_MS || config.pollIntervalMs > MAX_POLL_INTERVAL_MS) {
     errors.push("pollIntervalMs must be between 500 and 60000.");
+  }
+
+  if (config.reuseLease === null) {
+    errors.push("reuseLease must be a boolean.");
   }
 
   return errors;

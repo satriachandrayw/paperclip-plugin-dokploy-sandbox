@@ -23,6 +23,7 @@ const manifest: PaperclipPluginManifestV1 = {
       displayName: "Dokploy Sandbox",
       description:
         "Runs Paperclip sandbox environments in Dokploy Sandboxes through the Dokploy API.",
+      sandboxCapabilities: { reusableLeases: true },
       configSchema: {
         type: "object",
         properties: {
@@ -107,6 +108,12 @@ const manifest: PaperclipPluginManifestV1 = {
             minimum: 500,
             description:
               "How often a running command is polled for new output and its exit code. Live log lines arrive at this cadence.",
+          },
+          reuseLease: {
+            type: "boolean",
+            default: false,
+            description:
+              "Keep the sandbox after a run so the next run of the same issue can reuse it; it is removed after inactivityTimeoutMs idle.",
           },
         },
         required: ["dokployUrl", "apiKey", "image"],

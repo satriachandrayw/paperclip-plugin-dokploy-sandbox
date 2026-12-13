@@ -124,6 +124,31 @@ try {
     const receipt = await release();
     expect(receipt?.state === "destroyed", `a destroyed receipt, got ${JSON.stringify(receipt)}`);
   });
+  await step("reuse: release keeps, resume reattaches, destroy removes", async () => {
+    const reuseConfig = { ...config, reuseLease: true };
+    const reuseBase = { ...base, config: reuseConfig };
+    const first = await hooks.onEnvironmentAcquireLease({ ...reuseBase, runId: `smoke-reuse-${Date.now()}` });
+    let id = first.providerLeaseId;
+    const exec = (l, command, args) => hooks.onEnvironmentExecute({ ...reuseBase, lease: l, command, args });
+    try {
+      const marker = `/var/tmp/smoke-reuse-${Date.now()}`;
+      const wrote = await exec(first, "sh", ["-c", `echo kept > ${marker}`]);
+      expect(wrote.exitCode === 0, `the marker file to be written, got ${JSON.stringify(wrote)}`);
+      const receipt = await hooks.onEnvironmentReleaseLease({ ...reuseBase, providerLeaseId: id, leaseMetadata: first.metadata });
+      expect(receipt?.state === "stopped", `a stopped receipt, got ${JSON.stringify(receipt)}`);
+      const resumed = await hooks.onEnvironmentResumeLease({ ...reuseBase, providerLeaseId: id, leaseMetadata: first.metadata });
+      expect(resumed.providerLeaseId === id, `the same lease after resume, got ${JSON.stringify(resumed)}`);
+      const read = await exec(resumed, "cat", [marker]);
+      expect(read.stdout === "kept\n", `the marker file after resume, got ${JSON.stringify(read)}`);
+      const destroyed = await hooks.onEnvironmentDestroyLease({ ...reuseBase, providerLeaseId: id, leaseMetadata: first.metadata });
+      expect(destroyed?.state === "destroyed", `a destroyed receipt, got ${JSON.stringify(destroyed)}`);
+      const gone = await hooks.onEnvironmentResumeLease({ ...reuseBase, providerLeaseId: id, leaseMetadata: first.metadata });
+      expect(gone.providerLeaseId === null, `the sandbox to be gone, got ${JSON.stringify(gone)}`);
+      id = null;
+    } finally {
+      if (id) await hooks.onEnvironmentDestroyLease({ ...reuseBase, providerLeaseId: id }).catch(() => undefined);
+    }
+  });
 } catch {
   // the failing step already printed its line
 } finally {

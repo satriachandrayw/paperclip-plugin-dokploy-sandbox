@@ -180,6 +180,7 @@ describe("Dokploy sandbox provider plugin", () => {
         stagingDir: "/var/tmp/paperclip-dokploy-sandbox",
         timeoutMs: 1_800_000,
         pollIntervalMs: 2000,
+        reuseLease: false,
       },
     });
   });
@@ -418,6 +419,81 @@ describe("Dokploy sandbox provider plugin", () => {
         config: config(),
       } as never),
     ).rejects.toThrow(/sandbox\.remove/);
+  });
+
+  const releaseParams = (extra: Record<string, unknown> = {}, cfg: Record<string, unknown> = {}) =>
+    ({
+      driverKey: "dokploy",
+      companyId: "company-1",
+      environmentId: "env-1",
+      providerLeaseId: "sbx-1",
+      config: config({ inactivityTimeoutMs: 600_000, ...cfg }),
+      ...extra,
+    }) as never;
+
+  it("declares reusable leases", async () => {
+    const manifest = (await import("./manifest.js")).default;
+    const driver = manifest.environmentDrivers![0]! as unknown as {
+      sandboxCapabilities?: unknown;
+      configSchema: { properties: Record<string, { type: string; default: unknown }> };
+    };
+    expect(driver.sandboxCapabilities).toEqual({ reusableLeases: true });
+    expect(driver.configSchema.properties.reuseLease).toMatchObject({ type: "boolean", default: false });
+  });
+
+  it("keeps the sandbox on release when reuseLease is on", async () => {
+    const receipt = await plugin.definition.onEnvironmentReleaseLease?.(releaseParams({}, { reuseLease: true }));
+    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "stopped" });
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(0);
+    expect(fake.callsTo("sandbox.setTimeout")).toHaveLength(1);
+    expect(fake.callsTo("sandbox.setTimeout")[0]!.body).toEqual({ sandboxId: "sbx-1", timeoutMs: 600_000 });
+  });
+
+  it("removes the sandbox on release when reuseLease is off", async () => {
+    const receipt = await plugin.definition.onEnvironmentReleaseLease?.(releaseParams());
+    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "destroyed" });
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(1);
+    expect(fake.callsTo("sandbox.setTimeout")).toHaveLength(0);
+  });
+
+  it("removes the sandbox on release when cancelActiveWork is set even with reuseLease", async () => {
+    const receipt = await plugin.definition.onEnvironmentReleaseLease?.(
+      releaseParams({ cancelActiveWork: true }, { reuseLease: true }),
+    );
+    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "destroyed" });
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(1);
+  });
+
+  it("reports destroyed when a kept sandbox is already gone", async () => {
+    fake.failures.set("sandbox.exec", 404);
+    const receipt = await plugin.definition.onEnvironmentReleaseLease?.(releaseParams({}, { reuseLease: true }));
+    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "destroyed" });
+    expect(fake.callsTo("sandbox.remove")).toHaveLength(0);
+  });
+
+  it("resumes a kept sandbox and refreshes its timeout", async () => {
+    const resumed = await plugin.definition.onEnvironmentResumeLease?.({
+      driverKey: "dokploy",
+      companyId: "company-1",
+      environmentId: "env-1",
+      providerLeaseId: "sbx-1",
+      leaseMetadata: {},
+      config: config({ inactivityTimeoutMs: 600_000, reuseLease: true }),
+    } as never);
+    expect(resumed).toMatchObject({ providerLeaseId: "sbx-1" });
+    expect(fake.callsTo("sandbox.setTimeout")[0]!.body).toEqual({ sandboxId: "sbx-1", timeoutMs: 600_000 });
+    // the per-sandbox cache was forgotten, so the next execute refreshes again
+    await execute();
+    expect(fake.callsTo("sandbox.setTimeout")).toHaveLength(2);
+  });
+
+  it("rejects a non-boolean reuseLease", async () => {
+    await expect(
+      plugin.definition.onEnvironmentValidateConfig?.({
+        driverKey: "dokploy",
+        config: config({ reuseLease: "yes", pollIntervalMs: 2000 }),
+      }),
+    ).resolves.toEqual({ ok: false, errors: ["reuseLease must be a boolean."] });
   });
 
   it("destroy returns a destroyed receipt only after remove succeeds", async () => {
