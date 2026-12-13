@@ -52,11 +52,12 @@ The environment's probe creates a sandbox, runs `node --version`, removes it, an
 
 | Dokploy limit | Workaround |
 | --- | --- |
-| No stdin | Stdin is written to `<stagingDir>/stdin-<uuid>` with `writeFile`, redirected into the command with `< file`, and deleted afterwards. |
+| No stdin | Stdin is written to `<stagingDir>/stdin-<uuid>` (inside the launch call up to 64 KiB, otherwise with `writeFile`), redirected into the command with `< file`, and deleted afterwards. |
 | No Dokploy call runs longer than 10 minutes (`sandbox.exec` and the WebSocket both reject a larger `timeoutMs`) | Commands run detached (`setsid nohup sh -c ... &`) and the plugin polls with short `sandbox.exec` calls (60 s each) every `pollIntervalMs` until the command writes its exit code to a file. The command's own `timeoutMs` is enforced by the plugin, and every `timeoutMs` sent to Dokploy is clamped to 10 minutes. Output reaches the log at the poll cadence, not instantly. |
 | Output is capped at 1 MiB per stream | The command is wrapped so stdout and stderr are also written to files in `<stagingDir>`. The files are read back and returned, so the result is byte-exact (NUL bytes included) and not limited to 1 MiB. Each poll also returns the bytes added since the last poll (at most 256 KiB per stream), which are forwarded to the log. |
+| Each Dokploy call costs about 0.7 s | Fast path: the launch call waits up to 1.5 s for the command to finish and, if stdout+stderr total at most 256 KiB, returns them itself, so a short command takes one `sandbox.exec`; stdin up to 64 KiB goes inside that call. Slower or larger commands fall back to polling. |
 | Dokploy rejects request bodies over ~10 MiB | The cap is on the encoded request body (measured between 9.3 and 10.7 MiB), so the plugin moves files in 4 MiB parts; larger files are moved as numbered parts. Uploads are joined with one `cat` and checked with `sha256sum` against the local hash before they count as written. Downloads are split with `dd`, read part by part and checked against the sandbox's `sha256sum`. |
-| Inactivity timeout (5 minutes by default) | `sandbox.setTimeout` is called before every command. Errors from it are ignored. |
+| Inactivity timeout (5 minutes by default) | `sandbox.setTimeout` is called before a command, at most once per minute per sandbox. Errors from it are ignored. |
 | Each call on a remote server opens an SSH connection | At most 4 file transfers are in flight at once. |
 | `/tmp` is in memory under gVisor and invisible to `writeFile` | All staging files live under `stagingDir`, `/var/tmp` by default. |
 | A timed-out command must not linger | When `timeoutMs` passes the plugin kills the command's process group and returns `timedOut: true` with exit code 124. |

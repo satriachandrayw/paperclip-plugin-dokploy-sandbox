@@ -106,6 +106,14 @@ try {
     await run("rm", ["-f", remotePath]);
     expect(back.byteLength === bytes.byteLength && sha(back) === sha(bytes), "the 20 MiB file to read back with the same sha256");
   });
+  await step("20 short commands", async () => {
+    const started = Date.now();
+    for (let i = 0; i < 20; i += 1) {
+      const result = await run("true", []);
+      expect(result.exitCode === 0, `exit 0, got ${result.exitCode}`);
+    }
+    console.log(`INFO  average ${((Date.now() - started) / 20).toFixed(0)} ms per command`);
+  });
   if (process.env.SMOKE_LONG === "1") {
     await step("11 minute command", async () => {
       const result = await run("sh", ["-c", "sleep 660; echo done"], { timeoutMs: 900_000 });
