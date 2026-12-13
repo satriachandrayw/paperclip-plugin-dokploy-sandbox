@@ -35,6 +35,16 @@ function isLostLeaseError(error: unknown): boolean {
   return error instanceof DokployApiError && (error.status === 404 || error.status === 409);
 }
 
+/** Removes a sandbox; one that Dokploy no longer knows (404) is already destroyed. Other errors still throw. */
+async function removeOrConfirmGone(client: { removeSandbox(id: string): Promise<void> }, sandboxId: string): Promise<void> {
+  try {
+    await client.removeSandbox(sandboxId);
+  } catch (error) {
+    if (error instanceof DokployApiError && error.status === 404) return;
+    throw error;
+  }
+}
+
 function clientFor(rawConfig: Record<string, unknown>) {
   const config = parseDokployDriverConfig(rawConfig);
   return {
@@ -471,7 +481,8 @@ const plugin = definePlugin({
       return { providerLeaseId: sandboxId, state: "stopped" };
     }
     // A failed remove throws: no receipt may claim a sandbox is gone when it might not be.
-    await client.removeSandbox(params.providerLeaseId);
+    // A 404 is proof it is gone, so it counts as destroyed.
+    await removeOrConfirmGone(client, params.providerLeaseId);
     return { providerLeaseId: params.providerLeaseId, state: "destroyed" };
   },
 
@@ -480,7 +491,7 @@ const plugin = definePlugin({
   ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
     const { client } = clientFor(params.config);
-    await client.removeSandbox(params.providerLeaseId);
+    await removeOrConfirmGone(client, params.providerLeaseId);
     return { providerLeaseId: params.providerLeaseId, state: "destroyed" };
   },
 

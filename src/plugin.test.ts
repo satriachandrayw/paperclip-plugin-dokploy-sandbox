@@ -464,6 +464,23 @@ describe("Dokploy sandbox provider plugin", () => {
     expect(fake.callsTo("sandbox.remove")).toHaveLength(1);
   });
 
+  it("reports destroyed when destroying a sandbox Dokploy no longer has", async () => {
+    fake.failures.set("sandbox.remove", 404);
+    const receipt = await plugin.definition.onEnvironmentDestroyLease?.(releaseParams() as never);
+    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "destroyed" });
+  });
+
+  it("reports destroyed when releasing a sandbox Dokploy no longer has", async () => {
+    fake.failures.set("sandbox.remove", 404);
+    const receipt = await plugin.definition.onEnvironmentReleaseLease?.(releaseParams());
+    expect(receipt).toEqual({ providerLeaseId: "sbx-1", state: "destroyed" });
+  });
+
+  it("still fails a destroy when Dokploy refuses the remove for another reason", async () => {
+    fake.failures.set("sandbox.remove", 409);
+    await expect(plugin.definition.onEnvironmentDestroyLease?.(releaseParams() as never)).rejects.toThrow();
+  });
+
   it("reports destroyed when a kept sandbox is already gone", async () => {
     fake.failures.set("sandbox.exec", 404);
     const receipt = await plugin.definition.onEnvironmentReleaseLease?.(releaseParams({}, { reuseLease: true }));
