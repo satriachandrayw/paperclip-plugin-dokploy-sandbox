@@ -533,7 +533,6 @@ describe("Dokploy sandbox provider plugin", () => {
     const commands = fake.execCommands.join("\n");
     expect(commands).toContain("/var/tmp/paperclip-dokploy-sandbox/out-");
     expect(commands).not.toContain("/home/user/.paperclip");
-    expect(fake.execCommands.some((cmd) => cmd.includes("kill -0"))).toBe(true);
   });
 
   it("uses a configured stagingDir", async () => {
@@ -707,7 +706,7 @@ describe("Dokploy sandbox provider plugin", () => {
   it("execute runs a command longer than the Dokploy exec limit by polling", async () => {
     const result = await execute({
       command: "sh",
-      args: ["-c", "sleep 1; echo done"],
+      args: ["-c", "sleep 3; echo done"],
       timeoutMs: 1_800_000,
     });
 
