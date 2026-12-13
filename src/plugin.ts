@@ -121,9 +121,27 @@ function fileSyncContextFor(
 
 const preparedStagingDirs = new Set<string>();
 
+function stagingKey(sandboxId: string, stagingDir: string): string {
+  return `${sandboxId}:${stagingDir}`;
+}
+
+const TIMEOUT_REFRESH_INTERVAL_MS = 60_000;
+const lastTimeoutRefresh = new Map<string, number>();
+
+/** Keeps a long run from hitting the idle timeout, at most once per minute per sandbox; a failure is not fatal. */
+async function refreshInactivityTimeout(client: DokployClient, sandboxId: string, timeoutMs: number): Promise<void> {
+  const last = lastTimeoutRefresh.get(sandboxId);
+  const now = Date.now();
+  if (last !== undefined && now - last >= 0 && now - last < TIMEOUT_REFRESH_INTERVAL_MS) return;
+  lastTimeoutRefresh.set(sandboxId, now);
+  await client.setTimeout(sandboxId, timeoutMs).catch(() => {
+    lastTimeoutRefresh.delete(sandboxId);
+  });
+}
+
 /** Creates the staging directory as the sandbox user once per sandbox, so later files are writable by it. */
 async function ensureStagingDir(client: DokployClient, sandboxId: string, stagingDir: string): Promise<void> {
-  const key = `${sandboxId}:${stagingDir}`;
+  const key = stagingKey(sandboxId, stagingDir);
   if (preparedStagingDirs.has(key)) return;
   await client.runChecked(sandboxId, `mkdir -p ${shellQuote(stagingDir)}`, "staging directory setup");
   preparedStagingDirs.add(key);
@@ -132,6 +150,15 @@ async function ensureStagingDir(client: DokployClient, sandboxId: string, stagin
 const POLL_EXEC_TIMEOUT_MS = 60_000;
 const POLL_MAX_BYTES_PER_STREAM = 256 * 1024;
 const MAX_CONSECUTIVE_POLL_FAILURES = 5;
+/** How long the launch call waits for a short command to finish before it hands over to polling. */
+const FAST_PATH_WAIT_MS = 1500;
+/** Largest stdout+stderr the launch call returns itself. */
+const FAST_PATH_MAX_BYTES = 256 * 1024;
+/** Largest stdin sent inside the launch command instead of through writeFile. */
+const INLINE_STDIN_MAX_BYTES = 64 * 1024;
+const FAST_PATH_MARKER = "fast=1\n";
+const FAST_PATH_SLEEP_MS = 50;
+const STAGING_MISSING_PATTERN = /No such file or directory|Directory nonexistent|nonexistent directory/i;
 
 interface ExecFiles {
   stdout: string;
@@ -169,14 +196,46 @@ function buildWrappedCommand(input: {
   return lines.join("\n");
 }
 
-/** One short exec that starts the wrapped command detached in its own session and prints its pid. */
-function buildLaunchCommand(wrapped: string, pidFile: string): string {
-  return [
-    `setsid nohup sh -c ${shellQuote(wrapped)} </dev/null >/dev/null 2>&1 &`,
+/**
+ * One exec that (optionally) writes small stdin, starts the wrapped command detached in its own
+ * session, then waits up to `fastWaitMs` for the rc file. If the command finished and its output
+ * is small, the same call prints it (poll framing, behind a `fast=1` line) and removes its files;
+ * otherwise it prints just the pid and the caller polls as usual.
+ */
+function buildLaunchCommand(input: {
+  wrapped: string;
+  files: ExecFiles;
+  stdin: { path: string; base64: string } | null;
+  fastWaitMs: number;
+  cleanupPaths: string[];
+}): string {
+  const { files } = input;
+  const iterations = Math.max(0, Math.ceil(input.fastWaitMs / FAST_PATH_SLEEP_MS));
+  const lines: string[] = [];
+  if (input.stdin) {
+    lines.push(`printf %s ${shellQuote(input.stdin.base64)} | base64 -d > ${shellQuote(input.stdin.path)} || exit 1`);
+  }
+  lines.push(
+    `setsid nohup sh -c ${shellQuote(input.wrapped)} </dev/null >/dev/null 2>&1 &`,
     `p=$!`,
-    `echo "$p" > ${shellQuote(pidFile)}`,
+    `echo "$p" > ${shellQuote(files.pid)} || exit 1`,
+    `i=0`,
+    `while [ "$i" -lt ${iterations} ] && [ ! -f ${shellQuote(files.rc)} ]; do sleep 0.05; i=$((i+1)); done`,
+    `if [ -f ${shellQuote(files.rc)} ]; then`,
+    `so=$(wc -c < ${shellQuote(files.stdout)} | tr -d ' ')`,
+    `se=$(wc -c < ${shellQuote(files.stderr)} | tr -d ' ')`,
+    `if [ $((\${so:-0} + \${se:-0})) -le ${FAST_PATH_MAX_BYTES} ]; then`,
+    `echo "fast=1"`,
+    `echo "rc=$(cat ${shellQuote(files.rc)})"`,
+    `echo "stdout_data=$(base64 < ${shellQuote(files.stdout)} | tr -d '\\n')"`,
+    `echo "stderr_data=$(base64 < ${shellQuote(files.stderr)} | tr -d '\\n')"`,
+    `rm -f -- ${input.cleanupPaths.map(shellQuote).join(" ")}`,
+    `exit 0`,
+    `fi`,
+    `fi`,
     `echo "$p"`,
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 /**
@@ -468,6 +527,8 @@ const plugin = definePlugin({
       pid: path.posix.join(stagingDir, `out-${token}.pid`),
     };
     const stdinPath = typeof params.stdin === "string" ? path.posix.join(stagingDir, `stdin-${token}`) : null;
+    const stdinBytes = typeof params.stdin === "string" ? Buffer.from(params.stdin, "utf8") : null;
+    const inlineStdin = stdinPath !== null && stdinBytes !== null && stdinBytes.byteLength <= INLINE_STDIN_MAX_BYTES;
     const timeoutMs = params.timeoutMs ?? config.timeoutMs;
     const pollIntervalMs = Math.max(1, config.pollIntervalMs);
     const offsets = { stdout: 0, stderr: 0 };
@@ -482,12 +543,14 @@ const plugin = definePlugin({
       return state;
     };
 
+    const doomed = [files.stdout, files.stderr, files.rc, files.rcTmp, files.pid, ...(stdinPath ? [stdinPath] : [])];
+    let cleanedInline = false;
+
     try {
-      // Keep a long run from hitting the idle timeout; a failure here is not fatal.
-      await client.setTimeout(sandboxId, config.inactivityTimeoutMs).catch(() => undefined);
+      await refreshInactivityTimeout(client, sandboxId, config.inactivityTimeoutMs);
       await ensureStagingDir(client, sandboxId, stagingDir);
-      if (stdinPath !== null) {
-        await client.writeFile(sandboxId, stdinPath, Buffer.from(params.stdin as string, "utf8"));
+      if (stdinPath !== null && stdinBytes !== null && !inlineStdin) {
+        await client.writeFile(sandboxId, stdinPath, stdinBytes);
       }
 
       const wrapped = buildWrappedCommand({
@@ -499,13 +562,38 @@ const plugin = definePlugin({
         files,
       });
       const startedAt = Date.now();
-      const launched = await client.exec(sandboxId, {
-        cmd: buildLaunchCommand(wrapped, files.pid),
-        timeoutMs: POLL_EXEC_TIMEOUT_MS,
+      const launchCmd = buildLaunchCommand({
+        wrapped,
+        files,
+        stdin: inlineStdin && stdinPath !== null && stdinBytes !== null ? { path: stdinPath, base64: stdinBytes.toString("base64") } : null,
+        fastWaitMs: Math.min(FAST_PATH_WAIT_MS, timeoutMs),
+        cleanupPaths: doomed,
       });
-      if (launched.exitCode !== 0 || !/^\d+$/.test(launched.stdout.trim())) {
+      const launchOnce = () => client.exec(sandboxId, { cmd: launchCmd, timeoutMs: POLL_EXEC_TIMEOUT_MS });
+      const launchFailed = (r: { exitCode: number; stdout: string }) =>
+        r.exitCode !== 0 || !(r.stdout.startsWith(FAST_PATH_MARKER) || /^\d+$/.test(r.stdout.trim()));
+      let launched = await launchOnce();
+      if (launchFailed(launched) && STAGING_MISSING_PATTERN.test(`${launched.stderr}${launched.stdout}`)) {
+        // The staging dir vanished (sandbox restarted?): forget it, recreate it and retry once.
+        preparedStagingDirs.delete(stagingKey(sandboxId, stagingDir));
+        await ensureStagingDir(client, sandboxId, stagingDir);
+        launched = await launchOnce();
+      }
+      if (launchFailed(launched)) {
         const detail = `${launched.stderr}${launched.stdout}`.trim().slice(-500);
         throw new Error(`Failed to start the command in the Dokploy sandbox${detail ? `: ${detail}` : "."}`);
+      }
+
+      if (launched.stdout.startsWith(FAST_PATH_MARKER)) {
+        const fast = parsePollOutput(launched.stdout);
+        if (fast.rc !== null && fast.data.stdout !== null && fast.data.stderr !== null) {
+          cleanedInline = true;
+          const stdout = fast.data.stdout.toString("utf8");
+          const stderr = fast.data.stderr.toString("utf8");
+          logDokployExecSummary(params.command, fast.rc, stdout, stderr);
+          return { exitCode: fast.rc, timedOut: false, signal: null, stdout, stderr };
+        }
+        throw new Error("Failed to start the command in the Dokploy sandbox: malformed launch output.");
       }
 
       let state: PollState = { alive: true, rc: null, sizes: { stdout: 0, stderr: 0 }, data: { stdout: null, stderr: null } };
@@ -574,8 +662,9 @@ const plugin = definePlugin({
       }
       throw error;
     } finally {
-      const doomed = [files.stdout, files.stderr, files.rc, files.rcTmp, files.pid, ...(stdinPath ? [stdinPath] : [])];
-      await client.exec(sandboxId, { cmd: `rm -f -- ${doomed.map(shellQuote).join(" ")}` }).catch(() => undefined);
+      if (!cleanedInline) {
+        await client.exec(sandboxId, { cmd: `rm -f -- ${doomed.map(shellQuote).join(" ")}` }).catch(() => undefined);
+      }
     }
   },
 });

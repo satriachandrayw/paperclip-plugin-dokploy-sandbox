@@ -71,7 +71,7 @@ class FakeDokploy {
       case "sandbox.exec": {
         this.execCommands.push(String(body.cmd));
         this.execTimeouts.push(body.timeoutMs);
-        if (String(body.cmd).startsWith("setsid ")) events.push("launch");
+        if (String(body.cmd).includes("setsid nohup sh -c ")) events.push("launch");
         const override = this.execOverride?.(String(body.cmd));
         if (override) return json(override);
         const result = await runShell(String(body.cmd), body.cwd as string | undefined);
@@ -550,17 +550,79 @@ describe("Dokploy sandbox provider plugin", () => {
     const result = await execute({ command: "cat", args: [], stdin: "hello from stdin\n" });
 
     expect(result).toEqual({ exitCode: 0, timedOut: false, signal: null, stdout: "hello from stdin\n", stderr: "" });
-    const stdinWrites = fake
-      .callsTo("sandbox.writeFile")
-      .filter((call) => /\/staging\/stdin-[0-9a-f-]+$/.test(String(call.body.path)));
-    expect(stdinWrites).toHaveLength(1);
-    expect(stdinWrites[0]!.body.encoding).toBe("base64");
-    expect(Buffer.from(String(stdinWrites[0]!.body.content), "base64").toString("utf8")).toBe("hello from stdin\n");
-    const launch = fake.execCommands.find((cmd) => cmd.startsWith("setsid "))!;
-    expect(launch).toContain(String(stdinWrites[0]!.body.path));
+    const launch = fake.execCommands.find((cmd) => cmd.includes("setsid nohup sh -c "))!;
+    expect(launch).toMatch(/\/staging\/stdin-[0-9a-f-]+/);
     expect(launch).toContain(" < ");
     const leftovers = await fs.readdir(path.join(tmp, "staging"));
     expect(leftovers.filter((name) => name.startsWith("stdin-") || name.startsWith("out-"))).toEqual([]);
+  });
+
+  it("sends small stdin inline and large stdin through writeFile", async () => {
+    const small = await execute({ command: "cat", args: [], stdin: "small\n" });
+    expect(small).toMatchObject({ exitCode: 0, stdout: "small\n" });
+    expect(fake.callsTo("sandbox.writeFile").filter((c) => String(c.body.path).includes("stdin-"))).toHaveLength(0);
+
+    const bigInput = "x".repeat(64 * 1024 + 1);
+    const big = await execute({ command: "cat", args: [], stdin: bigInput });
+    expect(big?.stdout).toBe(bigInput);
+    const writes = fake.callsTo("sandbox.writeFile").filter((c) => String(c.body.path).includes("stdin-"));
+    expect(writes).toHaveLength(1);
+    expect(Buffer.from(String(writes[0]!.body.content), "base64").toString("utf8")).toBe(bigInput);
+
+    const exactly = "y".repeat(64 * 1024);
+    const edge = await execute({ command: "cat", args: [], stdin: exactly });
+    expect(edge?.stdout).toBe(exactly);
+    expect(fake.callsTo("sandbox.writeFile").filter((c) => String(c.body.path).includes("stdin-"))).toHaveLength(1);
+  });
+
+  it("returns a short command from the launch call alone", async () => {
+    await execute();
+    fake.calls.length = 0;
+    fake.execCommands.length = 0;
+
+    const result = await execute({ command: "printf", args: ["a\\000b"] });
+
+    expect(result).toEqual({ exitCode: 0, timedOut: false, signal: null, stdout: "a\u0000b", stderr: "" });
+    expect(fake.callsTo("sandbox.exec")).toHaveLength(1);
+    expect(fake.callsTo("sandbox.readFile")).toHaveLength(0);
+    expect(fake.callsTo("sandbox.writeFile")).toHaveLength(0);
+    const leftovers = await fs.readdir(path.join(tmp, "staging"));
+    expect(leftovers).toEqual([]);
+  });
+
+  it("falls back to polling when the command outlives the fast-path window", async () => {
+    const result = await execute({ command: "sh", args: ["-c", "sleep 2; echo late; exit 4"] });
+
+    expect(result).toEqual({ exitCode: 4, timedOut: false, signal: null, stdout: "late\n", stderr: "" });
+    expect(fake.execCommands.some((cmd) => cmd.includes("kill -0"))).toBe(true);
+    expect(fake.callsTo("sandbox.readFile").length).toBeGreaterThan(0);
+  });
+
+  it("falls back to polling when output exceeds the fast-path size", async () => {
+    const size = 256 * 1024 + 1;
+    const result = await execute({ command: "sh", args: ["-c", `head -c ${size} /dev/zero | tr '\\000' x`] });
+
+    expect(result?.exitCode).toBe(0);
+    expect(result?.stdout.length).toBe(size);
+    expect(fake.execCommands.some((cmd) => cmd.includes("kill -0"))).toBe(true);
+    expect(fake.callsTo("sandbox.readFile").length).toBeGreaterThan(0);
+  });
+
+  it("calls setTimeout at most once per minute per sandbox", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+      await execute();
+      await execute();
+      expect(fake.callsTo("sandbox.setTimeout")).toHaveLength(1);
+      await execute({ lease: lease("sbx-2") });
+      expect(fake.callsTo("sandbox.setTimeout")).toHaveLength(2);
+      vi.setSystemTime(new Date("2026-01-01T00:01:01Z"));
+      await execute();
+      expect(fake.callsTo("sandbox.setTimeout")).toHaveLength(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("execute returns stdout with NUL bytes unchanged", async () => {
@@ -583,19 +645,14 @@ describe("Dokploy sandbox provider plugin", () => {
     expect(leftovers.filter((name) => name.startsWith("out-"))).toEqual([]);
   });
 
-  it("execute refreshes the inactivity timeout before each command", async () => {
-    await execute({ config: config({ inactivityTimeoutMs: 900_000 }) });
+  it("execute refreshes the inactivity timeout before the first command", async () => {
     await execute({ config: config({ inactivityTimeoutMs: 900_000 }) });
 
-    const wsIndexes = events.flatMap((event, index) => (event === "launch" ? [index] : []));
-    expect(wsIndexes).toHaveLength(2);
-    let previous = -1;
-    for (const index of wsIndexes) {
-      expect(events.slice(previous + 1, index).filter((event) => event === "http:sandbox.setTimeout")).toHaveLength(1);
-      previous = index;
-    }
+    const launchIndex = events.indexOf("launch");
+    expect(launchIndex).toBeGreaterThan(-1);
+    expect(events.slice(0, launchIndex).filter((event) => event === "http:sandbox.setTimeout")).toHaveLength(1);
     const refreshes = fake.callsTo("sandbox.setTimeout");
-    expect(refreshes).toHaveLength(2);
+    expect(refreshes).toHaveLength(1);
     expect(refreshes[0]!.body).toEqual({ sandboxId: "sbx-1", timeoutMs: 900_000 });
   });
 
@@ -659,7 +716,7 @@ describe("Dokploy sandbox provider plugin", () => {
     for (const timeout of fake.execTimeouts) {
       expect(Number(timeout)).toBeLessThanOrEqual(600_000);
     }
-    expect(fake.execCommands.some((cmd) => cmd.startsWith("setsid nohup sh -c "))).toBe(true);
+    expect(fake.execCommands.some((cmd) => cmd.includes("setsid nohup sh -c "))).toBe(true);
   });
 
   it("execute reads the exit code from the rc file", async () => {
@@ -670,7 +727,7 @@ describe("Dokploy sandbox provider plugin", () => {
 
   it("execute reports a command that died without writing an rc file", async () => {
     fake.execOverride = (cmd) =>
-      cmd.startsWith("setsid ") ? { stdout: "999999\n", stderr: "", exitCode: 0, timedOut: false, truncated: false } : undefined;
+      cmd.includes("setsid nohup sh -c ") ? { stdout: "999999\n", stderr: "", exitCode: 0, timedOut: false, truncated: false } : undefined;
 
     const result = await execute();
 
