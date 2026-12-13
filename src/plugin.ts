@@ -139,6 +139,12 @@ async function refreshInactivityTimeout(client: DokployClient, sandboxId: string
   });
 }
 
+/** Kills the process group of every detached launch whose pid file is still in the staging dir. */
+function killStagedProcessesCommand(stagingDir: string): string {
+  const dir = shellQuote(stagingDir);
+  return `for f in ${dir}/out-*.pid; do [ -f "$f" ] || continue; p=$(cat "$f" 2>/dev/null); if [ -n "$p" ]; then kill -KILL -- -"$p" 2>/dev/null; pkill -KILL -P "$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; fi; done; true`;
+}
+
 /** Creates the staging directory as the sandbox user once per sandbox, so later files are writable by it. */
 async function ensureStagingDir(client: DokployClient, sandboxId: string, stagingDir: string): Promise<void> {
   const key = stagingKey(sandboxId, stagingDir);
@@ -418,6 +424,8 @@ const plugin = definePlugin({
     try {
       const info = await client.getSandbox(params.providerLeaseId);
       if (info.status !== "running") return expiredLease();
+      await client.setTimeout(params.providerLeaseId, config.inactivityTimeoutMs);
+      lastTimeoutRefresh.delete(params.providerLeaseId);
       return leaseFor(
         params.providerLeaseId,
         readNonEmptyString(params.leaseMetadata?.remoteCwd) ?? config.workdir,
@@ -433,7 +441,26 @@ const plugin = definePlugin({
     params: PluginEnvironmentReleaseLeaseParams,
   ): Promise<PluginEnvironmentTerminationReceipt | void> {
     if (!params.providerLeaseId) return;
-    const { client } = clientFor(params.config);
+    const { config, client } = clientFor(params.config);
+    const { resourceDisposition, cancelActiveWork } = params as { resourceDisposition?: unknown; cancelActiveWork?: unknown };
+    if (resourceDisposition !== "stop_and_retain" && config.reuseLease === true && !cancelActiveWork) {
+      const sandboxId = params.providerLeaseId;
+      try {
+        // Best effort: stop leftover detached launches so the next run starts clean.
+        await client
+          .exec(sandboxId, { cmd: killStagedProcessesCommand(stagingDirFor(config)), timeoutMs: POLL_EXEC_TIMEOUT_MS })
+          .catch((error: unknown) => {
+            if (isLostLeaseError(error)) throw error;
+          });
+        // Dokploy cannot stop a sandbox: leave it idle and let its timeout reap it.
+        await client.setTimeout(sandboxId, config.inactivityTimeoutMs);
+      } catch (error) {
+        if (isLostLeaseError(error)) return { providerLeaseId: sandboxId, state: "destroyed" };
+        throw error;
+      }
+      lastTimeoutRefresh.delete(sandboxId);
+      return { providerLeaseId: sandboxId, state: "stopped" };
+    }
     // A failed remove throws: no receipt may claim a sandbox is gone when it might not be.
     await client.removeSandbox(params.providerLeaseId);
     return { providerLeaseId: params.providerLeaseId, state: "destroyed" };
