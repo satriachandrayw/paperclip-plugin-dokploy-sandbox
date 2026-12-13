@@ -773,7 +773,7 @@ describe("Dokploy sandbox provider plugin", () => {
     await execute({
       command: "sh",
       args: ["-c", `echo ${marker} > ${tmp}/${marker}.txt; cat ${tmp}/${marker}.txt`],
-      env: { [marker]: marker },
+      env: { MARKER_ENV: marker },
       stdin: `${marker}\n`.repeat(2),
       cwd: tmp,
     });
