@@ -26,6 +26,8 @@ export { shellQuote };
 export const UPLOAD_PART_BYTES = TRANSFER_PART_BYTES;
 export const TRANSFER_ATTEMPTS = 3;
 export const TRANSFER_BACKOFF_MS = [1_000, 3_000] as const;
+/** Largest base64 payload sent inside a single exec command instead of writeFile parts. */
+export const INLINE_SYNC_MAX_ENCODED_BYTES = 48 * 1024;
 
 export interface FileSyncBridge {
   exec(sandboxId: string, request: DokployExecRequest): Promise<DokployExecResult>;
@@ -275,6 +277,23 @@ export function buildRemoteExtractCommand(input: {
   ].join(" && ");
 }
 
+export function buildInlineSyncCommand(input: {
+  archivePath: string;
+  base64: string;
+  targetDir: string;
+  keepTopLevel?: string | null;
+}): string {
+  return (
+    `mkdir -p ${shellQuote(path.posix.dirname(input.archivePath))} && ` +
+    `printf %s ${shellQuote(input.base64)} | base64 -d > ${shellQuote(input.archivePath)} && ` +
+    buildRemoteExtractCommand({
+      archivePath: input.archivePath,
+      targetDir: input.targetDir,
+      keepTopLevel: input.keepTopLevel,
+    })
+  );
+}
+
 async function syncOutMapping(context: FileSyncContext, mapping: PluginSyncFileMapping): Promise<number> {
   const source = assertSandboxPath(mapping.sourcePath, "source");
   const target = assertHostPath(mapping.targetPath, "target");
@@ -312,6 +331,18 @@ async function syncInMapping(context: FileSyncContext, mapping: PluginSyncFileMa
   const source = assertHostPath(mapping.sourcePath, "source");
   const target = assertSandboxPath(mapping.targetPath, "target");
   if (mapping.kind === "file") {
+    if (mapping.mode != null) {
+      const data = await fs.readFile(source);
+      const encoded = data.toString("base64");
+      if (encoded.length <= INLINE_SYNC_MAX_ENCODED_BYTES) {
+        await runRepeatableSandboxCommand(
+          context,
+          `mkdir -p ${shellQuote(path.posix.dirname(target))} && printf %s ${shellQuote(encoded)} | base64 -d > ${shellQuote(target)} && chmod ${(mapping.mode & 0o7777).toString(8)} ${shellQuote(target)}`,
+          { label: "inline sync" },
+        );
+        return data.byteLength;
+      }
+    }
     const bytes = await uploadHostFile(context, source, target);
     if (mapping.mode != null) {
       await runSandboxCommand(context, `chmod ${(mapping.mode & 0o7777).toString(8)} ${shellQuote(target)}`, {
@@ -329,6 +360,21 @@ async function syncInMapping(context: FileSyncContext, mapping: PluginSyncFileMa
       followSymlinks: mapping.followSymlinks,
     });
     const remoteArchive = path.posix.join(context.stagingDir, `sync-in-${randomUUID()}.tar`);
+    const archive = await fs.readFile(localArchive);
+    const encoded = archive.toString("base64");
+    if (encoded.length <= INLINE_SYNC_MAX_ENCODED_BYTES) {
+      await runRepeatableSandboxCommand(
+        context,
+        buildInlineSyncCommand({
+          archivePath: remoteArchive,
+          base64: encoded,
+          targetDir: target,
+          keepTopLevel: stagingSegmentInside(context, target),
+        }),
+        { label: "inline sync" },
+      );
+      return archive.byteLength;
+    }
     try {
       // Create the staging dir as the sandbox user so later cleanup is allowed to touch it.
       await runSandboxCommand(context, `mkdir -p ${shellQuote(context.stagingDir)}`, { label: "staging setup" });

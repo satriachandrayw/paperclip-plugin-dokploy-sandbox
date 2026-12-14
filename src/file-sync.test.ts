@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -61,6 +62,7 @@ function fakeFetch(): typeof fetch {
   }) as typeof fetch;
 }
 
+let dokployCalls: string[] = [];
 let tmp: string;
 let sandboxRoot: string;
 
@@ -68,6 +70,7 @@ function realContext(overrides: Partial<FileSyncContext> = {}): FileSyncContext 
   const client = createDokployClient({
     config: { dokployUrl: "https://dokploy.test", apiKey: KEY, workdir: path.join(sandboxRoot, "home") },
     fetch: fakeFetch(),
+    onCall: (event) => dokployCalls.push(event.procedure),
   });
   return {
     bridge: client,
@@ -102,6 +105,7 @@ function mockContext(bridge: Partial<FileSyncBridge>): FileSyncContext {
 
 describe("Dokploy file sync", () => {
   beforeEach(async () => {
+    dokployCalls = [];
     tmp = await fs.mkdtemp(path.join(os.tmpdir(), "dokploy-sync-test-"));
     sandboxRoot = path.join(tmp, "sandbox");
     await fs.mkdir(sandboxRoot, { recursive: true });
@@ -131,6 +135,52 @@ describe("Dokploy file sync", () => {
     expect(await fs.readFile(path.join(target, "sub", "b.bin"))).toEqual(Buffer.from([0, 1, 0, 255]));
     await expect(fs.stat(path.join(target, "stale.txt"))).rejects.toThrow();
     expect(await fs.readdir(path.join(sandboxRoot, "home", ".paperclip"))).toEqual([]);
+  });
+
+  it("sync in of a small directory is one Dokploy call", async () => {
+    const hostDir = path.join(tmp, "small-dir");
+    await fs.mkdir(hostDir, { recursive: true });
+    await fs.writeFile(path.join(hostDir, "one.txt"), "one\n");
+    await fs.writeFile(path.join(hostDir, "two.txt"), "two\n");
+    const target = path.join(sandboxRoot, "small-target");
+
+    await performSyncIn(realContext(), [
+      { operationId: "op-small", files: [{ sourcePath: hostDir, targetPath: target, kind: "directory" }] },
+    ]);
+
+    expect(dokployCalls).toEqual(["sandbox.exec"]);
+    expect(await fs.readFile(path.join(target, "one.txt"), "utf8")).toBe("one\n");
+    expect(await fs.readFile(path.join(target, "two.txt"), "utf8")).toBe("two\n");
+  });
+
+  it("sync in of a small file with a mode is one Dokploy call", async () => {
+    const source = path.join(tmp, "small.txt");
+    await fs.writeFile(source, "small file\n");
+    const target = path.join(sandboxRoot, "files", "small.txt");
+
+    await performSyncIn(realContext(), [
+      { operationId: "op-file", files: [{ sourcePath: source, targetPath: target, kind: "file", mode: 0o640 }] },
+    ]);
+
+    expect(dokployCalls).toEqual(["sandbox.exec"]);
+    expect(await fs.readFile(target, "utf8")).toBe("small file\n");
+    expect((await fs.stat(target)).mode & 0o7777).toBe(0o640);
+  });
+
+  it("sync in of a directory above the inline cap uploads the archive", async () => {
+    const hostDir = path.join(tmp, "large-dir");
+    await fs.mkdir(hostDir, { recursive: true });
+    const big = randomBytes(64 * 1024);
+    await fs.writeFile(path.join(hostDir, "big.bin"), big);
+    const target = path.join(sandboxRoot, "large-target");
+
+    await performSyncIn(realContext(), [
+      { operationId: "op-large", files: [{ sourcePath: hostDir, targetPath: target, kind: "directory" }] },
+    ]);
+
+    expect(dokployCalls.filter((procedure) => procedure === "sandbox.writeFile")).toHaveLength(1);
+    expect(dokployCalls).toHaveLength(4);
+    expect(await fs.readFile(path.join(target, "big.bin"))).toEqual(big);
   });
 
   it("sync in into the workdir keeps the staging directory", async () => {
@@ -232,12 +282,10 @@ describe("Dokploy file sync", () => {
     ]);
 
     expect(result.operations[0]).toEqual({ operationId: "op-in", filesTransferred: 1, bytesTransferred: 4 });
-    expect(uploadFile.mock.calls[0]?.[0]).toBe("sbx-1");
-    expect(uploadFile.mock.calls[0]?.[1]).toBe("/workspace/.paperclip-runtime/workspace.tar");
-    expect(uploadFile.mock.calls[0]?.[2]).toMatchObject({ size: 4 });
+    expect(uploadFile).not.toHaveBeenCalled();
     const commands = exec.mock.calls.map((call) => (call[1] as { cmd: string }).cmd);
     expect(commands).toEqual([
-      "chmod 600 '/workspace/.paperclip-runtime/workspace.tar'",
+      "mkdir -p '/workspace/.paperclip-runtime' && printf %s 'AQIDAA==' | base64 -d > '/workspace/.paperclip-runtime/workspace.tar' && chmod 600 '/workspace/.paperclip-runtime/workspace.tar'",
       "tar -xf /workspace/.paperclip-runtime/workspace.tar",
       "rm -f /workspace/.paperclip-runtime/workspace.tar",
     ]);
