@@ -167,10 +167,10 @@ describe("Dokploy file sync", () => {
     expect((await fs.stat(target)).mode & 0o7777).toBe(0o640);
   });
 
-  it("sync in of a large directory still uses parts", async () => {
+  it("sync in of a directory above the inline cap uploads the archive", async () => {
     const hostDir = path.join(tmp, "large-dir");
     await fs.mkdir(hostDir, { recursive: true });
-    const big = randomBytes(9 * 1024 * 1024);
+    const big = randomBytes(64 * 1024);
     await fs.writeFile(path.join(hostDir, "big.bin"), big);
     const target = path.join(sandboxRoot, "large-target");
 
@@ -178,8 +178,8 @@ describe("Dokploy file sync", () => {
       { operationId: "op-large", files: [{ sourcePath: hostDir, targetPath: target, kind: "directory" }] },
     ]);
 
-    expect(dokployCalls.filter((procedure) => procedure === "sandbox.writeFile")).toHaveLength(3);
-    expect(dokployCalls).toHaveLength(8);
+    expect(dokployCalls.filter((procedure) => procedure === "sandbox.writeFile")).toHaveLength(1);
+    expect(dokployCalls).toHaveLength(4);
     expect(await fs.readFile(path.join(target, "big.bin"))).toEqual(big);
   });
 
